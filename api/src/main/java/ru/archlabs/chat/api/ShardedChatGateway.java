@@ -3,10 +3,10 @@ package ru.archlabs.chat.api;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -38,36 +38,46 @@ import ru.archlabs.proto.common.ChatMessage;
 import ru.archlabs.proto.common.UserState;
 
 /**
- * The input element of the sharded system. It owns the deterministic entity-to-shard
- * mapping, routes single-entity calls to one computational shard, and scatters general
- * operations over every shard before combining their reports.
+ * The input element of the sharded system. It delegates key-to-service selection to a
+ * {@link ShardSelector}, routes single-entity calls to the selected shard, and scatters
+ * general operations over every shard before combining their reports.
  */
 public final class ShardedChatGateway implements ChatGateway {
     private final List<ChatShard> shards;
-    private final ShardRouter router;
+    private final Map<String, ChatShard> shardsById;
+    private final ShardSelector selector;
     private final ExecutorService fanOut;
     private final ChatMetrics metrics = new ChatMetrics();
 
     public ShardedChatGateway(List<ChatShard> shards) {
-        this(shards, Executors.newVirtualThreadPerTaskExecutor());
+        this(shards, new DeterministicShardSelector());
     }
 
-    ShardedChatGateway(List<ChatShard> shards, ExecutorService fanOut) {
+    public ShardedChatGateway(List<ChatShard> shards, ShardSelector selector) {
+        this(shards, selector, Executors.newVirtualThreadPerTaskExecutor());
+    }
+
+    ShardedChatGateway(List<ChatShard> shards, ShardSelector selector, ExecutorService fanOut) {
         if (shards == null || shards.isEmpty()) {
             throw new IllegalArgumentException("At least one chat shard is required");
         }
         this.shards = List.copyOf(shards);
+        this.selector = Objects.requireNonNull(selector, "selector");
         this.fanOut = Objects.requireNonNull(fanOut, "fanOut");
-        router = new ShardRouter(this.shards.size());
-        Set<String> ids = new HashSet<String>();
+        HashMap<String, ChatShard> byId = new HashMap<String, ChatShard>();
         for (ChatShard shard : this.shards) {
-            if (!ids.add(shard.id())) {
+            if (byId.put(shard.id(), shard) != null) {
                 throw new IllegalArgumentException("Duplicate shard id: " + shard.id());
             }
         }
+        shardsById = Map.copyOf(byId);
     }
 
     public static ShardedChatGateway fromSpec(String spec) {
+        return fromSpec(spec, new DeterministicShardSelector());
+    }
+
+    public static ShardedChatGateway fromSpec(String spec, ShardSelector selector) {
         if (spec == null || spec.isBlank()) {
             throw new IllegalArgumentException("Shard list must not be blank");
         }
@@ -79,7 +89,7 @@ public final class ShardedChatGateway implements ChatGateway {
                 shards.add(openShard(entry));
             }
         }
-        return new ShardedChatGateway(shards);
+        return new ShardedChatGateway(shards, selector);
     }
 
     @Override
@@ -242,9 +252,13 @@ public final class ShardedChatGateway implements ChatGateway {
 
     @Override
     public void close() {
-        fanOut.shutdownNow();
-        for (ChatShard shard : shards) {
-            shard.close();
+        try {
+            selector.close();
+        } finally {
+            fanOut.shutdownNow();
+            for (ChatShard shard : shards) {
+                shard.close();
+            }
         }
     }
 
@@ -284,7 +298,12 @@ public final class ShardedChatGateway implements ChatGateway {
     }
 
     private ChatShard shardFor(String user) {
-        return shards.get(router.indexOf(user));
+        String shardId = selector.select(user, shardIds());
+        ChatShard shard = shardsById.get(shardId);
+        if (shard == null) {
+            throw new ChatInternalException("Unknown chat shard: " + shardId);
+        }
+        return shard;
     }
 
     private List<ChatShard> otherShards(ChatShard origin) {

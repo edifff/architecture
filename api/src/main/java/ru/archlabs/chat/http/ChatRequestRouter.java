@@ -11,6 +11,7 @@ import io.netty.handler.codec.http.QueryStringDecoder;
 import ru.archlabs.chat.domain.ChatConflictException;
 import ru.archlabs.chat.domain.ChatException;
 import ru.archlabs.chat.domain.ChatNotFoundException;
+import ru.archlabs.chat.domain.ChatUnavailableException;
 import ru.archlabs.chat.domain.ChatValidationException;
 
 final class ChatRequestRouter {
@@ -37,6 +38,9 @@ final class ChatRequestRouter {
                     ResponseWriter.error(ctx, HttpResponseStatus.CONFLICT, exception.getMessage());
                 } catch (ChatNotFoundException exception) {
                     ResponseWriter.error(ctx, HttpResponseStatus.NOT_FOUND, exception.getMessage());
+                } catch (ChatUnavailableException exception) {
+                    ResponseWriter.error(
+                            ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, exception.getMessage());
                 } catch (ChatException exception) {
                     ResponseWriter.error(
                             ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, exception.getMessage());

@@ -1,3 +1,4 @@
+# perf/load.sh 10 20
 x-storage-shard: &storage-shard
   build:
     context: .
@@ -5,6 +6,11 @@ x-storage-shard: &storage-shard
       MODULE: storage-service
   image: arch-labs-storage:dev
   restart: unless-stopped
+  networks:
+    - backend
+  expose:
+    - "9092"
+    - "9102"
 
 x-chat-shard: &chat-shard
   build:
@@ -13,8 +19,29 @@ x-chat-shard: &chat-shard
       MODULE: chat-service
   image: arch-labs-chat-service:dev
   restart: unless-stopped
+  networks:
+    - backend
+  expose:
+    - "9091"
+    - "9101"
 
 services:
+  zookeeper:
+    image: zookeeper:3.9.3
+    restart: unless-stopped
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: "srvr,ruok"
+    networks:
+      - backend
+    volumes:
+      - zookeeper-data:/data
+    healthcheck:
+      test: ["CMD", "zkServer.sh", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   storage-1:
     <<: *storage-shard
     environment:
@@ -25,9 +52,6 @@ services:
       SHARD_INDEX: "0"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-1"
-    ports:
-      - "9191:9092"
-      - "9111:9102"
     volumes:
       - storage-1-data:/data
 
@@ -41,9 +65,6 @@ services:
       SHARD_INDEX: "1"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-2"
-    ports:
-      - "9192:9092"
-      - "9112:9102"
     volumes:
       - storage-2-data:/data
 
@@ -57,9 +78,6 @@ services:
       SHARD_INDEX: "2"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-3"
-    ports:
-      - "9193:9092"
-      - "9113:9102"
     volumes:
       - storage-3-data:/data
 
@@ -73,11 +91,13 @@ services:
       HEALTH_PORT: "9101"
       SHARD_INDEX: "0"
       SHARD_ID: "chat-1"
-    ports:
-      - "9091:9091"
-      - "9101:9101"
+      ZOOKEEPER_CONNECT: "zookeeper:2181"
+      CHAT_ADVERTISE_HOST: "chat-1"
+      CHAT_CAPACITY: "3"
     depends_on:
       storage-1:
+        condition: service_healthy
+      zookeeper:
         condition: service_healthy
 
   chat-2:
@@ -90,11 +110,13 @@ services:
       HEALTH_PORT: "9101"
       SHARD_INDEX: "1"
       SHARD_ID: "chat-2"
-    ports:
-      - "9092:9091"
-      - "9102:9101"
+      ZOOKEEPER_CONNECT: "zookeeper:2181"
+      CHAT_ADVERTISE_HOST: "chat-2"
+      CHAT_CAPACITY: "3"
     depends_on:
       storage-2:
+        condition: service_healthy
+      zookeeper:
         condition: service_healthy
 
   chat-3:
@@ -107,11 +129,13 @@ services:
       HEALTH_PORT: "9101"
       SHARD_INDEX: "2"
       SHARD_ID: "chat-3"
-    ports:
-      - "9093:9091"
-      - "9103:9101"
+      ZOOKEEPER_CONNECT: "zookeeper:2181"
+      CHAT_ADVERTISE_HOST: "chat-3"
+      CHAT_CAPACITY: "3"
     depends_on:
       storage-3:
+        condition: service_healthy
+      zookeeper:
         condition: service_healthy
 
   api:
@@ -122,13 +146,18 @@ services:
     image: arch-labs-api:dev
     environment:
       CHAT_SHARDS: "chat-1@chat-1:9091,chat-2@chat-2:9091,chat-3@chat-3:9091"
+      ZOOKEEPER_CONNECT: "zookeeper:2181"
       ARCHLABS_HTTP_PORT: "8080"
       ARCHLABS_METRICS_PORT: "9100"
       HEALTH_PORT: "9100"
     ports:
-      - "8080:8080"
-      - "9100:9100"
+      - "127.0.0.1:8080:8080"
+    networks:
+      - frontend
+      - backend
     depends_on:
+      zookeeper:
+        condition: service_healthy
       chat-1:
         condition: service_healthy
       chat-2:
@@ -143,10 +172,13 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./perf/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    networks:
+      - frontend
+      - backend
     depends_on:
       api:
         condition: service_healthy
@@ -171,8 +203,14 @@ services:
     profiles:
       - test
 
+networks:
+  frontend:
+  backend:
+    internal: true
+
 volumes:
   storage-1-data:
   storage-2-data:
   storage-3-data:
+  zookeeper-data:
   prometheus-data:

@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.function.Consumer;
 
+import ru.archlabs.chat.domain.ChatUnavailableException;
 import ru.archlabs.chat.domain.ChatUser;
 import ru.archlabs.chat.domain.Message;
 import ru.archlabs.chat.metrics.ChatMetrics;
@@ -16,6 +17,7 @@ final class FakeChatGateway implements ChatGateway {
     private int lastLimit;
     private Consumer<Message> lastListener;
     private ChatUser lastState;
+    private boolean unavailable;
 
     String lastUser() {
         return lastUser;
@@ -41,8 +43,15 @@ final class FakeChatGateway implements ChatGateway {
         return lastListener;
     }
 
+    void unavailable(boolean value) {
+        unavailable = value;
+    }
+
     @Override
     public ChatUser connect(String user) {
+        if (unavailable) {
+            throw new ChatUnavailableException("No chat service is available");
+        }
         lastUser = user;
         lastState = new ChatUser(user, true, true, Instant.EPOCH);
         return lastState;

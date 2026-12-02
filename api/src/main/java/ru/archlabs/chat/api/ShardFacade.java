@@ -1,7 +1,7 @@
 package ru.archlabs.chat.api;
 
 /**
- * Facade that exposes the deterministic entity-to-shard assignment.
+ * Facade that exposes the stored entity-to-service assignment.
  */
 public final class ShardFacade {
     private final ChatGateway gateway;

@@ -7,6 +7,7 @@ public sealed class ChatException extends RuntimeException
         permits ChatValidationException,
                 ChatConflictException,
                 ChatNotFoundException,
+                ChatUnavailableException,
                 ChatInternalException {
 
     protected ChatException(String message) {
