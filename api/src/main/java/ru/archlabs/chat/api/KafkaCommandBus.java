@@ -9,10 +9,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
@@ -43,7 +45,20 @@ public final class KafkaCommandBus implements CommandBus {
         this.producer = KafkaClients.producer(bootstrap);
         this.consumer =
                 KafkaClients.consumer(bootstrap, "api-replies-" + UUID.randomUUID());
-        this.consumer.subscribe(java.util.List.of(KafkaTopics.REPLIES));
+        this.consumer.subscribe(
+                java.util.List.of(KafkaTopics.REPLIES),
+                new ConsumerRebalanceListener() {
+                    @Override
+                    public void onPartitionsAssigned(
+                            java.util.Collection<TopicPartition> partitions) {
+                        consumer.seekToEnd(partitions);
+                    }
+
+                    @Override
+                    public void onPartitionsRevoked(
+                            java.util.Collection<TopicPartition> partitions) {
+                    }
+                });
         running.set(true);
         thread = new Thread(this::loop, "api-replies");
         thread.start();

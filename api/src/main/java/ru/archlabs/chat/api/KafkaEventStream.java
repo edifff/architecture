@@ -9,8 +9,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.common.TopicPartition;
 
 import ru.archlabs.chat.domain.Message;
 import ru.archlabs.chat.messaging.KafkaClients;
@@ -36,7 +38,20 @@ public final class KafkaEventStream implements EventStream {
      */
     public KafkaEventStream(String bootstrap) {
         this.consumer = KafkaClients.consumer(bootstrap, "api-events-" + UUID.randomUUID());
-        this.consumer.subscribe(List.of(KafkaTopics.EVENTS));
+        this.consumer.subscribe(
+                List.of(KafkaTopics.EVENTS),
+                new ConsumerRebalanceListener() {
+                    @Override
+                    public void onPartitionsAssigned(
+                            java.util.Collection<TopicPartition> partitions) {
+                        consumer.seekToEnd(partitions);
+                    }
+
+                    @Override
+                    public void onPartitionsRevoked(
+                            java.util.Collection<TopicPartition> partitions) {
+                    }
+                });
         running.set(true);
         thread = new Thread(this::loop, "api-events");
         thread.start();
