@@ -1,5 +1,21 @@
 # Performance notes
 
+## Kafka failover
+
+`perf/failover.sh <users> <messages>` starts the load client, stops `chat-2` after five
+seconds, samples the API request rate from Prometheus while the survivors take over the
+partition, then prints the load-client output and restarts `chat-2`.
+
+The expected shape is a short dip or flat interval of a few seconds (the Kafka session
+timeout and group rebalance), followed by recovery on `chat-1` and `chat-3`. Requests
+already published to Kafka are replayed, so the load client must finish with zero errors.
+
+Useful Prometheus queries:
+
+```promql
+sum(rate(archlabs_requests_total[30s]))
+```
+
 ## Load client
 
 `perf/load.sh` compiles a dependency-free JDK HTTP client and drives the api layer:

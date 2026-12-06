@@ -22,7 +22,9 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /app.jar /app/app.jar
 USER app
-ENV ARCHLABS_DB_URL="jdbc:h2:file:/data/chat;DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0"
+ENV ARCHLABS_DB_URL="jdbc:postgresql://postgres:5432/chat"
+ENV ARCHLABS_DB_USER=postgres
+ENV ARCHLABS_DB_PASSWORD=postgres
 ENV ARCHLABS_HTTP_PORT=8080
 ENV ARCHLABS_METRICS_PORT=9100
 ENV HEALTH_PORT=9100

@@ -25,117 +25,187 @@ x-chat-shard: &chat-shard
     - "9091"
     - "9101"
 
+x-postgres: &postgres
+  image: postgres:16-alpine
+  restart: unless-stopped
+  environment:
+    POSTGRES_DB: chat
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+  networks:
+    - backend
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres -d chat"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+    start_period: 5s
+
 services:
-  zookeeper:
-    image: zookeeper:3.9.3
+  kafka:
+    image: apache/kafka:3.9.1
     restart: unless-stopped
     environment:
-      ZOO_4LW_COMMANDS_WHITELIST: "srvr,ruok"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
     networks:
       - backend
-    volumes:
-      - zookeeper-data:/data
     healthcheck:
-      test: ["CMD", "zkServer.sh", "status"]
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 || exit 1",
+        ]
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      start_period: 20s
+
+  postgres-1:
+    <<: *postgres
+    volumes:
+      - postgres-1-data:/var/lib/postgresql/data
+
+  postgres-2:
+    <<: *postgres
+    volumes:
+      - postgres-2-data:/var/lib/postgresql/data
+
+  postgres-3:
+    <<: *postgres
+    volumes:
+      - postgres-3-data:/var/lib/postgresql/data
 
   storage-1:
     <<: *storage-shard
     environment:
-      ARCHLABS_DB_URL: "jdbc:h2:file:/data/chat;DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0"
+      ARCHLABS_DB_URL: "jdbc:postgresql://postgres-1:5432/chat"
+      ARCHLABS_DB_USER: "postgres"
+      ARCHLABS_DB_PASSWORD: "postgres"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       STORAGE_PORT: "9092"
       STORAGE_METRICS_PORT: "9102"
       HEALTH_PORT: "9102"
       SHARD_INDEX: "0"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-1"
-    volumes:
-      - storage-1-data:/data
+    depends_on:
+      postgres-1:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
 
   storage-2:
     <<: *storage-shard
     environment:
-      ARCHLABS_DB_URL: "jdbc:h2:file:/data/chat;DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0"
+      ARCHLABS_DB_URL: "jdbc:postgresql://postgres-2:5432/chat"
+      ARCHLABS_DB_USER: "postgres"
+      ARCHLABS_DB_PASSWORD: "postgres"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       STORAGE_PORT: "9092"
       STORAGE_METRICS_PORT: "9102"
       HEALTH_PORT: "9102"
       SHARD_INDEX: "1"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-2"
-    volumes:
-      - storage-2-data:/data
+    depends_on:
+      postgres-2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
 
   storage-3:
     <<: *storage-shard
     environment:
-      ARCHLABS_DB_URL: "jdbc:h2:file:/data/chat;DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0"
+      ARCHLABS_DB_URL: "jdbc:postgresql://postgres-3:5432/chat"
+      ARCHLABS_DB_USER: "postgres"
+      ARCHLABS_DB_PASSWORD: "postgres"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       STORAGE_PORT: "9092"
       STORAGE_METRICS_PORT: "9102"
       HEALTH_PORT: "9102"
       SHARD_INDEX: "2"
       SHARD_COUNT: "3"
       SHARD_ID: "storage-3"
-    volumes:
-      - storage-3-data:/data
+    depends_on:
+      postgres-3:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
 
   chat-1:
     <<: *chat-shard
     environment:
-      STORAGE_HOST: storage-1
-      STORAGE_PORT: "9092"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      CHAT_ID: "chat-1"
+      CHAT_PARTITIONS: "3"
+      STORAGE_TARGETS: "storage-1:9092,storage-2:9092,storage-3:9092"
       CHAT_PORT: "9091"
       CHAT_METRICS_PORT: "9101"
       HEALTH_PORT: "9101"
-      SHARD_INDEX: "0"
-      SHARD_ID: "chat-1"
-      ZOOKEEPER_CONNECT: "zookeeper:2181"
-      CHAT_ADVERTISE_HOST: "chat-1"
-      CHAT_CAPACITY: "3"
     depends_on:
+      kafka:
+        condition: service_healthy
       storage-1:
         condition: service_healthy
-      zookeeper:
+      storage-2:
+        condition: service_healthy
+      storage-3:
         condition: service_healthy
 
   chat-2:
     <<: *chat-shard
     environment:
-      STORAGE_HOST: storage-2
-      STORAGE_PORT: "9092"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      CHAT_ID: "chat-2"
+      CHAT_PARTITIONS: "3"
+      STORAGE_TARGETS: "storage-1:9092,storage-2:9092,storage-3:9092"
       CHAT_PORT: "9091"
       CHAT_METRICS_PORT: "9101"
       HEALTH_PORT: "9101"
-      SHARD_INDEX: "1"
-      SHARD_ID: "chat-2"
-      ZOOKEEPER_CONNECT: "zookeeper:2181"
-      CHAT_ADVERTISE_HOST: "chat-2"
-      CHAT_CAPACITY: "3"
     depends_on:
+      kafka:
+        condition: service_healthy
+      storage-1:
+        condition: service_healthy
       storage-2:
         condition: service_healthy
-      zookeeper:
+      storage-3:
         condition: service_healthy
 
   chat-3:
     <<: *chat-shard
     environment:
-      STORAGE_HOST: storage-3
-      STORAGE_PORT: "9092"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      CHAT_ID: "chat-3"
+      CHAT_PARTITIONS: "3"
+      STORAGE_TARGETS: "storage-1:9092,storage-2:9092,storage-3:9092"
       CHAT_PORT: "9091"
       CHAT_METRICS_PORT: "9101"
       HEALTH_PORT: "9101"
-      SHARD_INDEX: "2"
-      SHARD_ID: "chat-3"
-      ZOOKEEPER_CONNECT: "zookeeper:2181"
-      CHAT_ADVERTISE_HOST: "chat-3"
-      CHAT_CAPACITY: "3"
     depends_on:
-      storage-3:
+      kafka:
         condition: service_healthy
-      zookeeper:
+      storage-1:
+        condition: service_healthy
+      storage-2:
+        condition: service_healthy
+      storage-3:
         condition: service_healthy
 
   api:
@@ -145,8 +215,9 @@ services:
         MODULE: api
     image: arch-labs-api:dev
     environment:
-      CHAT_SHARDS: "chat-1@chat-1:9091,chat-2@chat-2:9091,chat-3@chat-3:9091"
-      ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      CHAT_PARTITIONS: "3"
+      CHAT_REPLY_TIMEOUT_MS: "10000"
       ARCHLABS_HTTP_PORT: "8080"
       ARCHLABS_METRICS_PORT: "9100"
       HEALTH_PORT: "9100"
@@ -156,7 +227,7 @@ services:
       - frontend
       - backend
     depends_on:
-      zookeeper:
+      kafka:
         condition: service_healthy
       chat-1:
         condition: service_healthy
@@ -209,8 +280,8 @@ networks:
     internal: true
 
 volumes:
-  storage-1-data:
-  storage-2-data:
-  storage-3-data:
-  zookeeper-data:
+  kafka-data:
+  postgres-1-data:
+  postgres-2-data:
+  postgres-3-data:
   prometheus-data:
