@@ -22,6 +22,16 @@ import ru.archlabs.chat.storage.InMemoryChatStorage;
 public final class ChatServerImpl implements ChatServer {
     private static final String HISTORY_OPERATION = "history";
 
+    /**
+     * How live messages reach clients.
+     */
+    public enum DeliveryMode {
+        /** Deliver directly to local session listeners. */
+        LOCAL,
+        /** Publish events; the API owns SSE connections. */
+        EVENT_STREAM
+    }
+
     private final Object lock = new Object();
     private final SessionRegistry sessions = new SessionRegistry();
     private final ChatMetrics metrics;
@@ -29,6 +39,7 @@ public final class ChatServerImpl implements ChatServer {
     private final MessageService messages;
     private final NotificationService notifications;
     private final MessageDeliveryService delivery;
+    private final DeliveryMode deliveryMode;
 
     public ChatServerImpl() {
         this(new InMemoryChatStorage());
@@ -43,8 +54,22 @@ public final class ChatServerImpl implements ChatServer {
     }
 
     public ChatServerImpl(ChatStorage storage, ChatMetrics metrics, Clock clock) {
+        this(storage, metrics, clock, DeliveryMode.LOCAL);
+    }
+
+    /**
+     * Creates a server with an explicit delivery mode.
+     *
+     * @param storage storage port
+     * @param metrics metrics registry
+     * @param clock clock
+     * @param deliveryMode delivery mode
+     */
+    public ChatServerImpl(
+            ChatStorage storage, ChatMetrics metrics, Clock clock, DeliveryMode deliveryMode) {
         Objects.requireNonNull(storage, "storage");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
+        this.deliveryMode = Objects.requireNonNull(deliveryMode, "deliveryMode");
         this.users = new UserAccountService(storage, clock);
         this.messages = new MessageService(storage, clock);
         this.notifications = new NotificationService(storage, clock);
@@ -63,7 +88,7 @@ public final class ChatServerImpl implements ChatServer {
             ChatSessionImpl session = new ChatSessionImpl(this, user);
             sessions.add(session);
             metrics.onlineUsers(sessions.size());
-            if (state.notificationsEnabled()) {
+            if (deliveryMode == DeliveryMode.LOCAL && state.notificationsEnabled()) {
                 notifications
                         .pending(user)
                         .forEach(pending -> session.deliver(pending.message(), pending.id()));
@@ -84,6 +109,36 @@ public final class ChatServerImpl implements ChatServer {
     public List<Message> history(int limit) {
         metrics.requestProcessed(HISTORY_OPERATION);
         return messages.history(limit);
+    }
+
+    /**
+     * Finds the live session for a user.
+     *
+     * @param userName user name
+     * @return live session or {@code null}
+     */
+    public ChatSession findSession(String userName) {
+        synchronized (lock) {
+            return sessions.find(userName).orElse(null);
+        }
+    }
+
+    /**
+     * Disconnects a user even when this worker does not hold the live session.
+     *
+     * @param userName user name
+     */
+    public void disconnect(String userName) {
+        String user = requireName(userName);
+        synchronized (lock) {
+            ChatSessionImpl session = sessions.find(user).orElse(null);
+            if (session == null) {
+                users.disconnect(user);
+                metrics.onlineUsers(sessions.size());
+            } else {
+                session.close();
+            }
+        }
     }
 
     @Override
@@ -120,7 +175,10 @@ public final class ChatServerImpl implements ChatServer {
             metrics.notificationStored(offlineRecipients.size());
             liveSessions = sessions.snapshot();
         }
-        int delivered = delivery.deliver(liveSessions, message);
+        int delivered =
+                deliveryMode == DeliveryMode.LOCAL
+                        ? delivery.deliver(liveSessions, message)
+                        : 0;
         return new DeliverySummary(chats, delivered, offlineRecipients.size());
     }
 
@@ -143,7 +201,10 @@ public final class ChatServerImpl implements ChatServer {
             metrics.notificationStored(offlineRecipients.size());
             liveSessions = sessions.snapshot();
         }
-        int delivered = delivery.deliver(liveSessions, message);
+        int delivered =
+                deliveryMode == DeliveryMode.LOCAL
+                        ? delivery.deliver(liveSessions, message)
+                        : 0;
         return new StatusDispatch(
                 message, new DeliverySummary(chats, delivered, offlineRecipients.size()));
     }
