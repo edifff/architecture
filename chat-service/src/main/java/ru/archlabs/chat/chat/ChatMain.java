@@ -85,21 +85,23 @@ public final class ChatMain {
         TopicInitializer.ensureTopics(bootstrap, partitions);
         ShardedChatStorage reads = ShardedChatStorage.fromSpec(storageTargets);
         UserStateStore state = new UserStateStore();
+        ChatMetrics chatMetrics = new ChatMetrics();
         KafkaPersistencePublisher persistence =
-                new KafkaPersistencePublisher(bootstrap, partitions);
+                new KafkaPersistencePublisher(bootstrap, partitions, chatMetrics);
         LocalWriteModelChatStorage storage =
                 new LocalWriteModelChatStorage(reads, state, persistence, Clock.systemUTC());
         ChatServerImpl server =
                 new ChatServerImpl(
                         storage,
-                        new ChatMetrics(),
+                        chatMetrics,
                         Clock.systemUTC(),
                         ChatServerImpl.DeliveryMode.EVENT_STREAM);
         KafkaEventPublisher events = new KafkaEventPublisher(bootstrap, partitions);
         ChatCommandHandler handler = new ChatCommandHandler(server, storage, events);
         UserStateConsumer stateConsumer = new UserStateConsumer(bootstrap, chatId, state);
         ChatCommandWorker worker = new ChatCommandWorker(bootstrap, handler);
-        MetricsHttpServer metrics = new MetricsHttpServer(server.metrics(), metricsPort);
+        MetricsHttpServer metrics =
+                new MetricsHttpServer(chatMetrics, metricsPort);
         stateConsumer.start();
         worker.start();
         metrics.start();

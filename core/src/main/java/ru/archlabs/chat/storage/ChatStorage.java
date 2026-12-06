@@ -34,6 +34,17 @@ public interface ChatStorage extends AutoCloseable {
 
     void markNotificationDelivered(long notificationId, Instant at);
 
+    /**
+     * Marks a notification delivered using its recipient as the routing key.
+     *
+     * @param recipient notification recipient
+     * @param notificationId notification id
+     * @param at delivery time
+     */
+    default void markNotificationDelivered(String recipient, long notificationId, Instant at) {
+        markNotificationDelivered(notificationId, at);
+    }
+
     void resetOnlineUsers();
 
     @Override

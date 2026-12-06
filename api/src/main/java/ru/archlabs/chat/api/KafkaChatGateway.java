@@ -39,7 +39,9 @@ public final class KafkaChatGateway implements ChatGateway {
     private final EventStream events;
     private final int partitions;
     private final Duration timeout;
-    private final ChatMetrics metrics = new ChatMetrics();
+    private final ChatMetrics metrics;
+    private final java.util.concurrent.atomic.AtomicInteger inflight =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     /**
      * Creates a Kafka gateway with real Kafka clients.
@@ -49,15 +51,31 @@ public final class KafkaChatGateway implements ChatGateway {
      * @param timeout reply timeout
      */
     public KafkaChatGateway(String bootstrap, int partitions, Duration timeout) {
+        this(new ChatMetrics(), bootstrap, partitions, timeout);
+    }
+
+    private KafkaChatGateway(
+            ChatMetrics metrics, String bootstrap, int partitions, Duration timeout) {
         this(
+                metrics,
                 new KafkaCommandBus(bootstrap, partitions),
-                new KafkaEventStream(bootstrap),
+                new KafkaEventStream(bootstrap, metrics),
                 partitions,
                 timeout);
     }
 
     KafkaChatGateway(
             CommandBus bus, EventStream events, int partitions, Duration timeout) {
+        this(new ChatMetrics(), bus, events, partitions, timeout);
+    }
+
+    private KafkaChatGateway(
+            ChatMetrics metrics,
+            CommandBus bus,
+            EventStream events,
+            int partitions,
+            Duration timeout) {
+        this.metrics = metrics;
         this.bus = bus;
         this.events = events;
         this.partitions = partitions;
@@ -109,8 +127,12 @@ public final class KafkaChatGateway implements ChatGateway {
     @Override
     public AutoCloseable subscribe(String user, Consumer<Message> listener) {
         metrics.requestProcessed("api_subscribe");
+        ChatUser state = user(user);
         AutoCloseable subscription = events.subscribe(user, listener);
         try {
+            if (!state.notificationsEnabled()) {
+                return subscription;
+            }
             ChatReply pending = await(command(Operation.PENDING, user, "", 0, false, List.of()));
             ArrayList<Long> ids = new ArrayList<Long>();
             for (ChatNotification notification : pending.getNotificationsList()) {
@@ -169,14 +191,20 @@ public final class KafkaChatGateway implements ChatGateway {
     }
 
     private ChatReply await(ChatCommand command) {
-        CompletableFuture<ChatReply> future = bus.submit(command);
+        String operation = command.getOperation().name();
+        long start = System.nanoTime();
+        metrics.kafkaInflight(inflight.incrementAndGet());
+        boolean ok = false;
         try {
+            CompletableFuture<ChatReply> future = bus.submit(command);
             ChatReply reply = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
             if (!reply.getOk()) {
                 throw mapError(reply);
             }
+            ok = true;
             return reply;
         } catch (TimeoutException exception) {
+            bus.cancel(command.getRequestId());
             throw new ChatUnavailableException("Chat command timed out: " + command.getOperation());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
@@ -187,6 +215,10 @@ public final class KafkaChatGateway implements ChatGateway {
                 throw runtime;
             }
             throw new ChatInternalException("Chat command failed", cause);
+        } finally {
+            metrics.kafkaCommand(operation, ok ? "ok" : "error");
+            metrics.kafkaLatency(operation, (System.nanoTime() - start) / 1_000_000_000.0);
+            metrics.kafkaInflight(inflight.decrementAndGet());
         }
     }
 

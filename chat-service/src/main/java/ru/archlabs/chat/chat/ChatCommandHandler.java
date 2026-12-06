@@ -57,7 +57,16 @@ public final class ChatCommandHandler {
      * @return reply
      */
     public ChatReply handle(ChatCommand command) {
-        return MessageIds.withCommand(command.getRequestId(), () -> handleInternal(command));
+        long start = System.nanoTime();
+        ChatReply reply =
+                MessageIds.withCommand(command.getRequestId(), () -> handleInternal(command));
+        server.metrics()
+                .kafkaCommand(command.getOperation().name(), reply.getOk() ? "ok" : "error");
+        server.metrics()
+                .kafkaLatency(
+                        command.getOperation().name(),
+                        (System.nanoTime() - start) / 1_000_000_000.0);
+        return reply;
     }
 
     private ChatReply handleInternal(ChatCommand command) {
@@ -129,8 +138,8 @@ public final class ChatCommandHandler {
     }
 
     private ChatReply history(ChatCommand command) {
-        ChatSession session = ensureSession(command.getUser());
-        List<Message> messages = session.history(command.getLimit());
+        requireOnline(command.getUser());
+        List<Message> messages = server.history(command.getLimit());
         ChatReply.Builder builder = base(command);
         for (Message message : messages) {
             builder.addMessages(ChatProtoMapper.toProto(message));
@@ -139,9 +148,15 @@ public final class ChatCommandHandler {
     }
 
     private ChatReply setNotifications(ChatCommand command) {
-        ChatSession session = ensureSession(command.getUser());
-        session.setNotificationsEnabled(command.getEnabled());
+        requireOnline(command.getUser());
+        storage.setNotificationsEnabled(command.getUser(), command.getEnabled());
         return base(command).build();
+    }
+
+    private void requireOnline(String user) {
+        if (!server.user(user).online()) {
+            throw new ChatConflictException("User is not connected: " + user);
+        }
     }
 
     private ChatReply user(ChatCommand command) {
@@ -162,7 +177,7 @@ public final class ChatCommandHandler {
     private ChatReply acknowledge(ChatCommand command) {
         Instant at = Instant.now();
         for (long notificationId : command.getNotificationIdsList()) {
-            storage.markNotificationDelivered(notificationId, at);
+            storage.markNotificationDelivered(command.getUser(), notificationId, at);
         }
         return base(command).build();
     }
@@ -171,8 +186,18 @@ public final class ChatCommandHandler {
         ChatSession session = server.findSession(user);
         if (session == null) {
             session = server.connect(user);
+            server.metrics().sessionResumed();
         }
         return session;
+    }
+
+    /**
+     * Returns the shared metrics registry.
+     *
+     * @return metrics
+     */
+    public ru.archlabs.chat.metrics.ChatMetrics metrics() {
+        return server.metrics();
     }
 
     private static ChatReply.Builder base(ChatCommand command) {

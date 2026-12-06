@@ -17,6 +17,7 @@ import org.apache.kafka.common.TopicPartition;
 import ru.archlabs.chat.domain.Message;
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
+import ru.archlabs.chat.metrics.ChatMetrics;
 import ru.archlabs.proto.messaging.ChatEvent;
 
 /**
@@ -25,18 +26,30 @@ import ru.archlabs.proto.messaging.ChatEvent;
 public final class KafkaEventStream implements EventStream {
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(100);
 
+    private static final int MAX_DEDUP_IDS = 10000;
+
     private final org.apache.kafka.clients.consumer.Consumer<String, byte[]> consumer;
+    private final ChatMetrics metrics;
     private final Map<String, CopyOnWriteArrayList<Consumer<Message>>> listeners =
             new ConcurrentHashMap<String, CopyOnWriteArrayList<Consumer<Message>>>();
+    private final java.util.Set<Long> deliveredIds = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean firstAssignment = new AtomicBoolean(true);
     private final AtomicBoolean running = new AtomicBoolean();
     private Thread thread;
+
+    KafkaEventStream() {
+        this.consumer = null;
+        this.metrics = new ChatMetrics();
+    }
 
     /**
      * Creates and starts the event consumer.
      *
      * @param bootstrap Kafka bootstrap servers
+     * @param metrics metrics registry
      */
-    public KafkaEventStream(String bootstrap) {
+    public KafkaEventStream(String bootstrap, ChatMetrics metrics) {
+        this.metrics = metrics;
         this.consumer = KafkaClients.consumer(bootstrap, "api-events-" + UUID.randomUUID());
         this.consumer.subscribe(
                 List.of(KafkaTopics.EVENTS),
@@ -44,7 +57,9 @@ public final class KafkaEventStream implements EventStream {
                     @Override
                     public void onPartitionsAssigned(
                             java.util.Collection<TopicPartition> partitions) {
-                        consumer.seekToEnd(partitions);
+                        if (firstAssignment.compareAndSet(true, false)) {
+                            consumer.seekToEnd(partitions);
+                        }
                     }
 
                     @Override
@@ -72,23 +87,37 @@ public final class KafkaEventStream implements EventStream {
     }
 
     private void loop() {
-        while (running.get()) {
-            ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
-            for (ConsumerRecord<String, byte[]> record : records) {
-                try {
-                    onEvent(ChatEvent.parseFrom(record.value()));
-                } catch (com.google.protobuf.InvalidProtocolBufferException exception) {
-                    throw new IllegalStateException("Cannot decode chat event", exception);
+        try {
+            while (running.get()) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    try {
+                        onEvent(ChatEvent.parseFrom(record.value()));
+                    } catch (com.google.protobuf.InvalidProtocolBufferException exception) {
+                        System.err.println(
+                                "cannot decode chat event: " + exception.getMessage());
+                    }
+                }
+                if (!records.isEmpty()) {
+                    consumer.commitSync();
                 }
             }
-            if (!records.isEmpty()) {
-                consumer.commitSync();
-            }
+        } catch (org.apache.kafka.common.errors.WakeupException ignored) {
+            // close() wakes the consumer to stop the loop.
+        } finally {
+            consumer.close();
         }
-        consumer.close();
     }
 
     void onEvent(ChatEvent event) {
+        long id = event.getMessage().getId();
+        if (id > 0L && !deliveredIds.add(id)) {
+            return;
+        }
+        if (deliveredIds.size() > MAX_DEDUP_IDS) {
+            deliveredIds.clear();
+        }
+        metrics.sseEvent();
         Message message =
                 new Message(
                         event.getMessage().getId(),
@@ -119,7 +148,14 @@ public final class KafkaEventStream implements EventStream {
     @Override
     public void close() {
         running.set(false);
-        consumer.wakeup();
+        if (consumer == null) {
+            return;
+        }
+        try {
+            consumer.wakeup();
+        } catch (IllegalStateException ignored) {
+            // The loop already closed the consumer.
+        }
         if (thread != null) {
             try {
                 thread.join(5000L);

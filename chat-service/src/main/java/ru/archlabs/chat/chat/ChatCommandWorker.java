@@ -7,10 +7,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
@@ -40,7 +42,20 @@ public final class ChatCommandWorker {
     public ChatCommandWorker(String bootstrap, ChatCommandHandler handler) {
         this.handler = Objects.requireNonNull(handler, "handler");
         this.consumer = KafkaClients.consumer(bootstrap, "chat-service");
-        this.consumer.subscribe(List.of(KafkaTopics.COMMANDS));
+        this.consumer.subscribe(
+                List.of(KafkaTopics.COMMANDS),
+                new ConsumerRebalanceListener() {
+                    @Override
+                    public void onPartitionsAssigned(
+                            java.util.Collection<TopicPartition> partitions) {
+                        handler.metrics().kafkaRebalance();
+                    }
+
+                    @Override
+                    public void onPartitionsRevoked(
+                            java.util.Collection<TopicPartition> partitions) {
+                    }
+                });
         this.producer = KafkaClients.producer(bootstrap);
     }
 
@@ -54,16 +69,32 @@ public final class ChatCommandWorker {
     }
 
     private void loop() {
-        while (running.get()) {
-            ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
-            for (ConsumerRecord<String, byte[]> record : records) {
-                handle(record);
+        try {
+            while (running.get()) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    try {
+                        handle(record);
+                        consumer.commitSync();
+                    } catch (RuntimeException exception) {
+                        System.err.println(
+                                "chat command failed at offset "
+                                        + record.offset()
+                                        + ": "
+                                        + exception.getMessage());
+                        consumer.seek(
+                                new org.apache.kafka.common.TopicPartition(
+                                        record.topic(), record.partition()),
+                                record.offset());
+                        break;
+                    }
+                }
             }
-            if (!records.isEmpty()) {
-                consumer.commitSync();
-            }
+        } catch (org.apache.kafka.common.errors.WakeupException ignored) {
+            // close() wakes the consumer to stop the loop.
+        } finally {
+            consumer.close();
         }
-        consumer.close();
     }
 
     private void handle(ConsumerRecord<String, byte[]> record) {
@@ -90,7 +121,11 @@ public final class ChatCommandWorker {
      */
     public void close() {
         running.set(false);
-        consumer.wakeup();
+        try {
+            consumer.wakeup();
+        } catch (IllegalStateException ignored) {
+            // The loop already closed the consumer.
+        }
         if (thread != null) {
             try {
                 thread.join(5000L);

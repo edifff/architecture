@@ -44,7 +44,8 @@ public final class StorageMain {
                         .start();
         MetricsHttpServer metricsServer = new MetricsHttpServer(metrics, metricsPort);
         metricsServer.start();
-        KafkaPersistenceConsumer persistence = startPersistence(bootstrap, shardIndex, storage);
+        KafkaPersistenceConsumer persistence =
+                startPersistence(bootstrap, shardIndex, storage, metrics);
         Runtime.getRuntime()
                 .addShutdownHook(
                         new Thread(
@@ -65,13 +66,13 @@ public final class StorageMain {
     }
 
     private static KafkaPersistenceConsumer startPersistence(
-            String bootstrap, int shardIndex, PersistenceSink sink) {
+            String bootstrap, int shardIndex, PersistenceSink sink, ChatMetrics metrics) {
         if (bootstrap == null || bootstrap.isBlank()) {
             return null;
         }
         TopicInitializer.ensureTopics(bootstrap, KafkaTopics.PARTITIONS);
         KafkaPersistenceConsumer consumer =
-                new KafkaPersistenceConsumer(sink, bootstrap, shardIndex);
+                new KafkaPersistenceConsumer(sink, bootstrap, shardIndex, metrics);
         consumer.start();
         return consumer;
     }

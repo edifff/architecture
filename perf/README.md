@@ -13,7 +13,8 @@ already published to Kafka are replayed, so the load client must finish with zer
 Useful Prometheus queries:
 
 ```promql
-sum(rate(archlabs_requests_total[30s]))
+sum(rate(archlabs_kafka_commands_total{result="ok"}[30s]))
+histogram_quantile(0.95, rate(archlabs_kafka_command_latency_seconds_bucket[1m]))
 ```
 
 ## Load client

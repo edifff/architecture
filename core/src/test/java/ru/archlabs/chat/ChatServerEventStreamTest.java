@@ -1,6 +1,7 @@
 package ru.archlabs.chat;
 
 import java.time.Clock;
+import java.time.Instant;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,28 @@ final class ChatServerEventStreamTest {
 
             Assertions.assertNull(inbox.poll());
             Assertions.assertNotNull(second.findSession("alice"));
+        }
+    }
+
+    @Test
+    void onlineUsersOnOtherWorkersAndDisabledUsersAreNotQueued() {
+        Instant at = Instant.parse("2026-01-01T00:00:00Z");
+        InMemoryChatStorage storage = new InMemoryChatStorage();
+
+        try (ChatServerImpl server =
+                new ChatServerImpl(
+                        storage,
+                        new ChatMetrics(),
+                        Clock.systemUTC(),
+                        ChatServerImpl.DeliveryMode.EVENT_STREAM)) {
+            storage.connect("alice", at);
+            storage.connect("carol", at);
+            storage.setNotificationsEnabled("carol", false);
+            ChatSession bob = server.connect("bob");
+            bob.send("hello");
+
+            Assertions.assertTrue(storage.pendingNotifications("alice").isEmpty());
+            Assertions.assertTrue(storage.pendingNotifications("carol").isEmpty());
         }
     }
 

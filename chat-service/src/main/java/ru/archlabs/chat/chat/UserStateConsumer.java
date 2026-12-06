@@ -50,20 +50,26 @@ public final class UserStateConsumer {
     }
 
     private void loop() {
-        while (running.get()) {
-            ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
-            for (ConsumerRecord<String, byte[]> record : records) {
-                try {
-                    store.onEvent(UserStateEvent.parseFrom(record.value()));
-                } catch (com.google.protobuf.InvalidProtocolBufferException exception) {
-                    throw new IllegalStateException("Cannot decode user-state event", exception);
+        try {
+            while (running.get()) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    try {
+                        store.onEvent(UserStateEvent.parseFrom(record.value()));
+                    } catch (com.google.protobuf.InvalidProtocolBufferException exception) {
+                        System.err.println(
+                                "cannot decode user-state event: " + exception.getMessage());
+                    }
+                }
+                if (!records.isEmpty()) {
+                    consumer.commitSync();
                 }
             }
-            if (!records.isEmpty()) {
-                consumer.commitSync();
-            }
+        } catch (org.apache.kafka.common.errors.WakeupException ignored) {
+            // close() wakes the consumer to stop the loop.
+        } finally {
+            consumer.close();
         }
-        consumer.close();
     }
 
     /**
@@ -71,7 +77,11 @@ public final class UserStateConsumer {
      */
     public void close() {
         running.set(false);
-        consumer.wakeup();
+        try {
+            consumer.wakeup();
+        } catch (IllegalStateException ignored) {
+            // The loop already closed the consumer.
+        }
         if (thread != null) {
             try {
                 thread.join(5000L);

@@ -33,6 +33,24 @@ final class LocalWriteModelChatStorageTest {
     }
 
     @Test
+    void connectOnColdStatePreservesStoredNotificationPreference() {
+        RecordingPublisher publisher = new RecordingPublisher();
+        InMemoryChatStorage reads = new InMemoryChatStorage();
+        reads.connect("alice", NOW);
+        reads.setNotificationsEnabled("alice", false);
+        LocalWriteModelChatStorage storage =
+                new LocalWriteModelChatStorage(
+                        reads,
+                        new UserStateStore(),
+                        publisher,
+                        Clock.fixed(NOW, ZoneOffset.UTC));
+
+        storage.connect("alice", NOW);
+
+        Assertions.assertFalse(publisher.users.getFirst().getNotificationsEnabled());
+    }
+
+    @Test
     void appendMessagePublishesMessageAndOfflineNotification() {
         RecordingPublisher publisher = new RecordingPublisher();
         UserStateStore state = new UserStateStore();
@@ -57,6 +75,17 @@ final class LocalWriteModelChatStorageTest {
         Assertions.assertEquals(List.of(9L), publisher.acknowledged);
     }
 
+    @Test
+    void acknowledgementUsesRecipientAsPartitionKey() {
+        RecordingPublisher publisher = new RecordingPublisher();
+        LocalWriteModelChatStorage storage = storage(new UserStateStore(), publisher);
+
+        storage.markNotificationDelivered("alice", 9L, NOW);
+
+        Assertions.assertEquals("alice", publisher.ackKeys.getFirst());
+        Assertions.assertEquals("alice", publisher.ackRecipients.getFirst());
+    }
+
     private static LocalWriteModelChatStorage storage(
             UserStateStore state, RecordingPublisher publisher) {
         return new LocalWriteModelChatStorage(
@@ -72,6 +101,8 @@ final class LocalWriteModelChatStorageTest {
         private final List<NotificationPersist> notifications =
                 new ArrayList<NotificationPersist>();
         private final List<Long> acknowledged = new ArrayList<Long>();
+        private final List<String> ackKeys = new ArrayList<String>();
+        private final List<String> ackRecipients = new ArrayList<String>();
 
         @Override
         public void user(String key, UserStateEvent event) {
@@ -90,6 +121,8 @@ final class LocalWriteModelChatStorageTest {
 
         @Override
         public void ack(String key, AckPersist event) {
+            ackKeys.add(key);
+            ackRecipients.add(event.getRecipient());
             acknowledged.addAll(event.getNotificationIdsList());
         }
     }

@@ -17,6 +17,13 @@ public interface CommandBus extends AutoCloseable {
      */
     CompletableFuture<ChatReply> submit(ChatCommand command);
 
+    /**
+     * Removes a pending request after a timeout.
+     *
+     * @param requestId request id
+     */
+    void cancel(String requestId);
+
     @Override
     void close();
 }

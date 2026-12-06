@@ -17,7 +17,7 @@ docker compose -f "$ROOT/compose.yaml" stop chat-2
 
 for sample in 1 2 3 4 5 6; do
   value=$(curl -sG "$PROMETHEUS/api/v1/query" \
-    --data-urlencode 'query=sum(rate(archlabs_requests_total[30s]))' \
+    --data-urlencode 'query=sum(rate(archlabs_kafka_commands_total{result="ok"}[30s]))' \
     | sed -n 's/.*"value":\[[^,]*,"\([^"]*\)".*/\1/p')
   echo "sample $sample requests/s: ${value:-unavailable}"
   sleep 2
@@ -25,6 +25,12 @@ done
 
 wait "$LOAD_PID" || true
 cat "$OUT"
+if ! grep -q 'errors=0' "$OUT"; then
+  echo "FAIL: the load client reported errors during failover" >&2
+  rm -f "$OUT"
+  docker compose -f "$ROOT/compose.yaml" start chat-2
+  exit 1
+fi
 rm -f "$OUT"
 echo "restarting chat-2"
 docker compose -f "$ROOT/compose.yaml" start chat-2

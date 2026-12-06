@@ -59,6 +59,31 @@ final class KafkaChatGatewayTest {
     }
 
     @Test
+    void subscribeDoesNotReplayPendingNotificationsWhenDisabled() {
+        FakeCommandBus bus = new FakeCommandBus();
+        bus.responder = command -> {
+            if (command.getOperation() == Operation.GET_USER) {
+                return ChatReply.newBuilder()
+                        .setRequestId(command.getRequestId())
+                        .setOk(true)
+                        .setUser(ru.archlabs.proto.common.UserState.newBuilder()
+                                .setName("alice")
+                                .setOnline(true)
+                                .setNotificationsEnabled(false)
+                                .setLastSeenEpochMillis(1000))
+                        .build();
+            }
+            throw new AssertionError("PENDING must not be requested: " + command.getOperation());
+        };
+        KafkaChatGateway gateway =
+                new KafkaChatGateway(bus, new FakeEventStream(), 3, Duration.ofSeconds(1));
+
+        AutoCloseable subscription = gateway.subscribe("alice", message -> {
+        });
+        Assertions.assertNotNull(subscription);
+    }
+
+    @Test
     void notFoundMapsToNotFound() {
         FakeCommandBus bus = new FakeCommandBus();
         bus.responder = command -> ChatReply.newBuilder()
@@ -81,6 +106,10 @@ final class KafkaChatGatewayTest {
         public CompletableFuture<ChatReply> submit(ChatCommand command) {
             commands.add(command);
             return CompletableFuture.completedFuture(responder.apply(command));
+        }
+
+        @Override
+        public void cancel(String requestId) {
         }
 
         @Override

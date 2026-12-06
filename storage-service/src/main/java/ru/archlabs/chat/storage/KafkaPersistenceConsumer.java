@@ -16,6 +16,7 @@ import ru.archlabs.chat.domain.Message;
 import ru.archlabs.chat.domain.Notification;
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
+import ru.archlabs.chat.metrics.ChatMetrics;
 import ru.archlabs.proto.common.ChatMessage;
 import ru.archlabs.proto.messaging.AckPersist;
 import ru.archlabs.proto.messaging.MessagePersist;
@@ -30,6 +31,7 @@ public final class KafkaPersistenceConsumer {
     private static final String SINK = "sink";
 
     private final PersistenceSink sink;
+    private final ChatMetrics metrics;
     private final Consumer<String, byte[]> consumer;
     private final AtomicBoolean running = new AtomicBoolean();
     private final int shardIndex;
@@ -42,6 +44,7 @@ public final class KafkaPersistenceConsumer {
      */
     KafkaPersistenceConsumer(PersistenceSink sink) {
         this.sink = Objects.requireNonNull(sink, SINK);
+        this.metrics = new ChatMetrics();
         this.consumer = null;
         this.shardIndex = 0;
     }
@@ -52,9 +55,12 @@ public final class KafkaPersistenceConsumer {
      * @param sink persistence sink
      * @param bootstrap Kafka bootstrap servers
      * @param shardIndex partition and storage shard index
+     * @param metrics metrics registry
      */
-    public KafkaPersistenceConsumer(PersistenceSink sink, String bootstrap, int shardIndex) {
+    public KafkaPersistenceConsumer(
+            PersistenceSink sink, String bootstrap, int shardIndex, ChatMetrics metrics) {
         this.sink = Objects.requireNonNull(sink, SINK);
+        this.metrics = metrics;
         this.shardIndex = shardIndex;
         this.consumer = KafkaClients.consumer(bootstrap, "storage-" + shardIndex);
         this.consumer.assign(
@@ -84,14 +90,32 @@ public final class KafkaPersistenceConsumer {
     }
 
     private void pollLoop() {
-        while (running.get()) {
-            ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
-            for (ConsumerRecord<String, byte[]> record : records) {
-                apply(record);
-                consumer.commitSync();
+        try {
+            while (running.get()) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(POLL_TIMEOUT);
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    try {
+                        apply(record);
+                        consumer.commitSync();
+                    } catch (RuntimeException exception) {
+                        System.err.println(
+                                "persistence record failed at offset "
+                                        + record.offset()
+                                        + ": "
+                                        + exception.getMessage());
+                        consumer.seek(
+                                new org.apache.kafka.common.TopicPartition(
+                                        record.topic(), record.partition()),
+                                record.offset());
+                        break;
+                    }
+                }
             }
+        } catch (org.apache.kafka.common.errors.WakeupException ignored) {
+            // close() wakes the consumer to stop the loop.
+        } finally {
+            consumer.close();
         }
-        consumer.close();
     }
 
     void apply(ConsumerRecord<String, byte[]> record) {
@@ -106,9 +130,20 @@ public final class KafkaPersistenceConsumer {
                 default -> {
                 }
             }
+            metrics.persistConsumed(kind(record.topic()));
         } catch (com.google.protobuf.InvalidProtocolBufferException exception) {
             throw new IllegalStateException("Cannot decode " + record.topic(), exception);
         }
+    }
+
+    private static String kind(String topic) {
+        return switch (topic) {
+            case KafkaTopics.USERS -> "user";
+            case KafkaTopics.PERSIST_MESSAGES -> "message";
+            case KafkaTopics.PERSIST_NOTIFICATIONS -> "notification";
+            case KafkaTopics.ACKS -> "ack";
+            default -> "unknown";
+        };
     }
 
     private void applyUser(UserStateEvent event) {
@@ -159,7 +194,11 @@ public final class KafkaPersistenceConsumer {
     public void close() {
         running.set(false);
         if (consumer != null) {
-            consumer.wakeup();
+            try {
+                consumer.wakeup();
+            } catch (IllegalStateException ignored) {
+                // The loop already closed the consumer.
+            }
         }
         if (thread != null) {
             try {

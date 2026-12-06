@@ -164,11 +164,7 @@ public final class ChatServerImpl implements ChatServer {
         synchronized (lock) {
             List<ChatUser> localUsers = users.users();
             chats = localUsers.size();
-            offlineRecipients =
-                    localUsers.stream()
-                            .filter(user -> !sessions.contains(user.name()))
-                            .map(ChatUser::name)
-                            .toList();
+            offlineRecipients = offlineRecipients(localUsers);
             for (String recipient : offlineRecipients) {
                 notifications.enqueue(recipient, message);
             }
@@ -192,11 +188,7 @@ public final class ChatServerImpl implements ChatServer {
             requireActive(session);
             List<ChatUser> localUsers = users.users();
             chats = localUsers.size();
-            offlineRecipients =
-                    localUsers.stream()
-                            .filter(user -> !sessions.contains(user.name()))
-                            .map(ChatUser::name)
-                            .toList();
+            offlineRecipients = offlineRecipients(localUsers);
             message = messages.append(session.userName(), text, offlineRecipients);
             metrics.notificationStored(offlineRecipients.size());
             liveSessions = sessions.snapshot();
@@ -207,6 +199,19 @@ public final class ChatServerImpl implements ChatServer {
                         : 0;
         return new StatusDispatch(
                 message, new DeliverySummary(chats, delivered, offlineRecipients.size()));
+    }
+
+    private List<String> offlineRecipients(List<ChatUser> localUsers) {
+        if (deliveryMode == DeliveryMode.EVENT_STREAM) {
+            return localUsers.stream()
+                    .filter(user -> !user.online() && user.notificationsEnabled())
+                    .map(ChatUser::name)
+                    .toList();
+        }
+        return localUsers.stream()
+                .filter(user -> !sessions.contains(user.name()))
+                .map(ChatUser::name)
+                .toList();
     }
 
     List<Message> history(ChatSessionImpl session, int limit) {

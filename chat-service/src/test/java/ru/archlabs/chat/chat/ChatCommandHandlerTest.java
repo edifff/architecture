@@ -36,6 +36,27 @@ final class ChatCommandHandlerTest {
     }
 
     @Test
+    void historyForUnknownUserDoesNotCreateTheUser() {
+        ChatCommandHandler handler = handler(new RecordingEvents());
+
+        ChatReply reply = handler.handle(command("req-h", Operation.HISTORY, "nobody", ""));
+
+        Assertions.assertFalse(reply.getOk());
+        Assertions.assertEquals("NOT_FOUND", reply.getErrorCode());
+    }
+
+    @Test
+    void settingsForUnknownUserDoesNotCreateTheUser() {
+        ChatCommandHandler handler = handler(new RecordingEvents());
+
+        ChatReply reply =
+                handler.handle(command("req-s", Operation.SET_NOTIFICATIONS, "nobody", ""));
+
+        Assertions.assertFalse(reply.getOk());
+        Assertions.assertEquals("NOT_FOUND", reply.getErrorCode());
+    }
+
+    @Test
     void unknownUserFailsWithNotFound() {
         ChatCommandHandler handler = handler(new RecordingEvents());
 

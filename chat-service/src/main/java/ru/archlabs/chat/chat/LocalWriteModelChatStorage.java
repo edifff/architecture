@@ -55,6 +55,9 @@ public final class LocalWriteModelChatStorage implements ChatStorage {
     @Override
     public void connect(String name, Instant at) {
         LocalUser previous = state.find(name).orElse(null);
+        if (previous == null) {
+            previous = reads.findUser(name).map(LocalWriteModelChatStorage::toLocal).orElse(null);
+        }
         boolean notifications = previous == null || previous.notificationsEnabled();
         putUser(name, true, notifications, at);
     }
@@ -148,6 +151,17 @@ public final class LocalWriteModelChatStorage implements ChatStorage {
         publisher.ack(
                 key,
                 AckPersist.newBuilder().addNotificationIds(notificationId).build());
+    }
+
+    @Override
+    public void markNotificationDelivered(String recipient, long notificationId, Instant at) {
+        notificationRecipients.remove(notificationId);
+        publisher.ack(
+                recipient,
+                AckPersist.newBuilder()
+                        .setRecipient(recipient)
+                        .addNotificationIds(notificationId)
+                        .build());
     }
 
     @Override

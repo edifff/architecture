@@ -9,6 +9,7 @@ import ru.archlabs.chat.domain.ChatInternalException;
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
 import ru.archlabs.chat.messaging.Partitions;
+import ru.archlabs.chat.metrics.ChatMetrics;
 import ru.archlabs.proto.messaging.AckPersist;
 import ru.archlabs.proto.messaging.MessagePersist;
 import ru.archlabs.proto.messaging.NotificationPersist;
@@ -22,40 +23,48 @@ public final class KafkaPersistencePublisher implements PersistencePublisher {
 
     private final Producer<String, byte[]> producer;
     private final int partitions;
+    private final ChatMetrics metrics;
 
     /**
      * Creates a publisher.
      *
      * @param bootstrap Kafka bootstrap servers
      * @param partitions partition count
+     * @param metrics metrics registry
      */
-    public KafkaPersistencePublisher(String bootstrap, int partitions) {
-        this(KafkaClients.producer(bootstrap), partitions);
+    public KafkaPersistencePublisher(String bootstrap, int partitions, ChatMetrics metrics) {
+        this(KafkaClients.producer(bootstrap), partitions, metrics);
     }
 
-    KafkaPersistencePublisher(Producer<String, byte[]> producer, int partitions) {
+    KafkaPersistencePublisher(
+            Producer<String, byte[]> producer, int partitions, ChatMetrics metrics) {
         this.producer = producer;
         this.partitions = partitions;
+        this.metrics = metrics;
     }
 
     @Override
     public void user(String key, UserStateEvent event) {
         send(KafkaTopics.USERS, key, event.toByteArray());
+        metrics.persistProduced("user");
     }
 
     @Override
     public void message(String key, MessagePersist event) {
         send(KafkaTopics.PERSIST_MESSAGES, key, event.toByteArray());
+        metrics.persistProduced("message");
     }
 
     @Override
     public void notification(String key, NotificationPersist event) {
         send(KafkaTopics.PERSIST_NOTIFICATIONS, key, event.toByteArray());
+        metrics.persistProduced("notification");
     }
 
     @Override
     public void ack(String key, AckPersist event) {
         send(KafkaTopics.ACKS, key, event.toByteArray());
+        metrics.persistProduced("ack");
     }
 
     /**
