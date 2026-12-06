@@ -29,7 +29,7 @@ import ru.archlabs.chat.domain.Notification;
 /**
  * PostgreSQL storage for one shard. Every operation uses a short-lived pooled connection.
  */
-public final class PostgresChatStorage implements ChatStorage {
+public final class PostgresChatStorage implements ChatStorage, PersistenceSink {
     private static final String AT = "at";
     private static final String USER_SELECT =
             "SELECT name, online, notifications_enabled, last_seen ";
