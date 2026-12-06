@@ -3,7 +3,7 @@ package ru.archlabs.chat.api;
 import java.util.List;
 
 /**
- * Stable FNV-1a routing used when ZooKeeper coordination is not configured.
+ * Stable FNV-1a routing used for the in-process and deterministic fallbacks.
  */
 public final class DeterministicShardSelector implements ShardSelector {
     @Override

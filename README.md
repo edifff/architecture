@@ -1,5 +1,10 @@
 # Arch Labs: Chat System
 
+> **Kafka/PostgreSQL branch:** the runtime now uses Kafka for command distribution and
+> PostgreSQL for storage. ZooKeeper and H2 are removed. The ZooKeeper/H2 sections below
+> describe the previous lab and are kept for history. See
+> `docs/superpowers/specs/2026-12-06-kafka-failover-design.md` for the current design.
+
 A layered chat system. The input container exposes Netty HTTP/SSE, the domain container
 serves gRPC, and the storage container owns an embedded H2 database. The chat and storage
 layers are sharded by user into three identical stacks, with the input container acting

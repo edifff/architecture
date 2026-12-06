@@ -26,11 +26,6 @@
         </dependency>
         <dependency>
             <groupId>ru.archlabs</groupId>
-            <artifactId>arch-labs-coordination</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ru.archlabs</groupId>
             <artifactId>arch-labs-messaging</artifactId>
             <version>${project.version}</version>
         </dependency>

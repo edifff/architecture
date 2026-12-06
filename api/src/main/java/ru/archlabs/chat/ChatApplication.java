@@ -7,16 +7,13 @@ import ru.archlabs.chat.api.ChatGateway;
 import ru.archlabs.chat.api.GrpcChatGateway;
 import ru.archlabs.chat.api.KafkaChatGateway;
 import ru.archlabs.chat.api.ShardedChatGateway;
-import ru.archlabs.chat.api.ZooKeeperShardSelector;
-import ru.archlabs.chat.coordination.KeyRegistry;
-import ru.archlabs.chat.coordination.ZooKeeperKeyRegistry;
 import ru.archlabs.chat.http.ChatHttpServer;
 import ru.archlabs.chat.messaging.KafkaTopics;
 import ru.archlabs.chat.messaging.TopicInitializer;
 import ru.archlabs.chat.metrics.MetricsHttpServer;
 
 /**
- * Input container: Netty HTTP/SSE over Kafka, gRPC, deterministic shards or ZooKeeper.
+ * Input container: Netty HTTP/SSE over Kafka, gRPC or deterministic shards.
  */
 public final class ChatApplication {
     private static final String CHAT_SHARDS_PREFIX = "chat shards: ";
@@ -58,20 +55,11 @@ public final class ChatApplication {
             return new KafkaChatGateway(bootstrap, partitions, Duration.ofMillis(timeout));
         }
         String shardSpec = System.getenv().getOrDefault("CHAT_SHARDS", "");
-        String zooKeeper = System.getenv().getOrDefault("ZOOKEEPER_CONNECT", "");
-        int assignmentTimeout = intEnv("CHAT_ASSIGNMENT_TIMEOUT_MS", 5000);
         if (shardSpec.isBlank()) {
             return new GrpcChatGateway(chatHost, chatPort);
         }
-        if (zooKeeper.isBlank()) {
-            System.out.println(CHAT_SHARDS_PREFIX + shardSpec + " (deterministic)");
-            return ShardedChatGateway.fromSpec(shardSpec);
-        }
-        KeyRegistry registry = ZooKeeperKeyRegistry.connect(zooKeeper);
-        System.out.println(CHAT_SHARDS_PREFIX + shardSpec + " (zookeeper " + zooKeeper + ")");
-        return ShardedChatGateway.fromSpec(
-                shardSpec,
-                new ZooKeeperShardSelector(registry, Duration.ofMillis(assignmentTimeout)));
+        System.out.println(CHAT_SHARDS_PREFIX + shardSpec + " (deterministic)");
+        return ShardedChatGateway.fromSpec(shardSpec);
     }
 
     private static int intEnv(String name, int fallback) {
