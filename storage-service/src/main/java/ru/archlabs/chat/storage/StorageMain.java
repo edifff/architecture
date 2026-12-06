@@ -10,6 +10,8 @@ import ru.archlabs.chat.metrics.MetricsHttpServer;
  * Storage layer container: JDBC/H2 behind the storage gRPC contract.
  */
 public final class StorageMain {
+    private static final String POSTGRES_USER = "postgres";
+
     private StorageMain() {
     }
 
@@ -23,10 +25,12 @@ public final class StorageMain {
                 System.getenv()
                         .getOrDefault(
                                 "ARCHLABS_DB_URL",
-                                "jdbc:h2:file:/data/chat-" + shardIndex
-                                        + ";DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0");
+                                "jdbc:postgresql://localhost:5432/chat-" + shardIndex);
+        String dbUser = System.getenv().getOrDefault("ARCHLABS_DB_USER", POSTGRES_USER);
+        String dbPassword = System.getenv().getOrDefault("ARCHLABS_DB_PASSWORD", POSTGRES_USER);
 
-        JdbcChatStorage storage = new JdbcChatStorage(dbUrl, shardIndex, shardCount);
+        PostgresChatStorage storage =
+                new PostgresChatStorage(dbUrl, dbUser, dbPassword, shardIndex, shardCount);
         storage.initialize();
         storage.resetOnlineUsers();
         ChatMetrics metrics = new ChatMetrics();

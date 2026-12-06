@@ -1,26 +1,54 @@
 package ru.archlabs.chat;
 
-import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 
+import javax.sql.DataSource;
+
+import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
+
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import ru.archlabs.chat.domain.ChatUser;
 import ru.archlabs.chat.service.ChatServerImpl;
-import ru.archlabs.chat.storage.JdbcChatStorage;
+import ru.archlabs.chat.storage.PostgresChatStorage;
 
 
 final class PersistentChatServerTest extends ChatServerContractTest {
-    @TempDir
-    private Path tempDir;
+    private static EmbeddedPostgres postgres;
+    private static DataSource dataSource;
 
     private ChatServer server;
 
+    @BeforeAll
+    static void startPostgres() throws Exception {
+        postgres = EmbeddedPostgres.builder().start();
+        dataSource = postgres.getPostgresDatabase();
+    }
+
+    @AfterAll
+    static void stopPostgres() throws Exception {
+        postgres.close();
+    }
+
     @Override
     ChatServer createServer() {
-        server = new ChatServerImpl(new JdbcChatStorage(url()));
+        resetSchema();
+        server = new ChatServerImpl(new PostgresChatStorage(dataSource, 0, 1));
         return server;
+    }
+
+    private static void resetSchema() {
+        try (Connection connection = dataSource.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("DROP SCHEMA public CASCADE");
+            statement.execute("CREATE SCHEMA public");
+        } catch (Exception exception) {
+            throw new IllegalStateException("Cannot reset PostgreSQL schema", exception);
+        }
     }
 
     @Override
@@ -47,14 +75,14 @@ final class PersistentChatServerTest extends ChatServerContractTest {
 
     @Test
     void normalRestartKeepsStateAndBufferedNotifications() throws Exception {
-        ChatServerImpl first = new ChatServerImpl(new JdbcChatStorage(url()));
+        ChatServerImpl first = new ChatServerImpl(new PostgresChatStorage(dataSource, 0, 1));
         ChatSession alice = first.connect("alice");
         alice.setNotificationsEnabled(false);
         alice.close();
         first.connect("bob").send("persisted while disabled");
         first.close();
 
-        try (ChatServerImpl second = new ChatServerImpl(new JdbcChatStorage(url()))) {
+        try (ChatServerImpl second = new ChatServerImpl(new PostgresChatStorage(dataSource, 0, 1))) {
             ChatUser state = second.user("alice");
             Assertions.assertFalse(state.online());
             Assertions.assertFalse(state.notificationsEnabled());
@@ -72,11 +100,11 @@ final class PersistentChatServerTest extends ChatServerContractTest {
 
     @Test
     void crashRestartMarksUsersOfflineAndKeepsNotificationsPending() throws Exception {
-        ChatServerImpl first = new ChatServerImpl(new JdbcChatStorage(url()));
+        ChatServerImpl first = new ChatServerImpl(new PostgresChatStorage(dataSource, 0, 1));
         first.connect("alice").close();
         first.connect("bob").send("sent before crash");
 
-        try (ChatServerImpl second = new ChatServerImpl(new JdbcChatStorage(url()))) {
+        try (ChatServerImpl second = new ChatServerImpl(new PostgresChatStorage(dataSource, 0, 1))) {
             Assertions.assertFalse(second.user("alice").online());
 
             ChatServerContractTest.Inbox inbox = new Inbox();
@@ -87,9 +115,4 @@ final class PersistentChatServerTest extends ChatServerContractTest {
         }
     }
 
-    private String url() {
-        return "jdbc:h2:file:"
-                + tempDir.resolve("chat").toAbsolutePath()
-                + ";DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0";
-    }
 }
