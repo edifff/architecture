@@ -1,4 +1,4 @@
-# Kafka-based chat distribution and failover — design
+# Kafka-based chat distribution, failover and PostgreSQL storage — design
 
 **Date:** 2026-12-06
 **Branch:** `feature/kafka-service-failover`
@@ -29,12 +29,16 @@ This has three costs:
    connections; chat-service replicas become replaceable workers.
 6. Make **all** writes asynchronous. `connect`, `disconnect`, settings, notifications
    and messages become Kafka events. Chat-service never calls storage for writes.
-7. Expose metrics that show the throughput/latency dip caused by the failover.
+7. Replace the embedded H2 storage with an external PostgreSQL database, one database
+   per storage shard. Existing H2 data is not migrated; every deployment starts from
+   an empty database.
+8. Expose metrics that show the throughput/latency dip caused by the failover.
 
 ## 3. Non-goals
 
-- Replacing the storage tier with an external database. H2 and the storage-service
-  contract stay as a read model and durable materialized view.
+- Migrating existing H2 data. The current database is treated as empty; a deployment
+  creates the PostgreSQL schema from migrations. The storage-service contract stays as
+  a read model and durable materialized view.
 - Exactly-once end-to-end command processing. The design provides at-least-once
   processing plus idempotent writes.
 - Multi-datacenter or multi-broker Kafka. The lab deployment uses one KRaft broker.
@@ -48,9 +52,10 @@ This has three costs:
 | Failover semantics | Transparent to HTTP/SSE clients | User selected this option. API keeps the SSE socket; workers can die freely. |
 | Command transport | Kafka request/reply for all chat commands | One distribution mechanism for connect/send/status/history/user/settings. |
 | Session ownership | Kafka partition keyed by user, one consumer group | Kafka serializes a user's commands to one live worker and reassigns on death. |
-| Persistence | All writes asynchronous through Kafka | User selected this option. The chat request path never waits for H2. |
+| Persistence | All writes asynchronous through Kafka | User selected this option. The chat request path never waits for the database. |
 | Authoritative state | Compacted `chat.users` topic consumed by every worker | A new worker can resume users without a synchronous database read. |
 | Storage role | Read model / materialized view | Storage consumers apply Kafka events idempotently; reads serve history and pending notifications. |
+| Storage backend | PostgreSQL, one database per shard | User requested replacing H2. PostgreSQL gives `ON CONFLICT`, real concurrency and standard tooling. No data migration: the schema is created empty. |
 | Storage sharding | Preserved via explicit FNV partitions | Any worker can serve any user, regardless of which storage shard owns the user. |
 | SSE source | API consumes `chat.events` | SSE survives worker death and does not depend on a gRPC stream to one worker. |
 
@@ -94,7 +99,7 @@ This has three costs:
         |        |        |
    Kafka persistence consumers (partition 0/1/2)
                  |
-              H2 volumes
+        PostgreSQL volumes
 ```
 
 ### 5.1 Kafka topics
@@ -179,7 +184,7 @@ maps domain errors to the existing HTTP statuses exactly as `GrpcErrors` does to
    - return the `Message` immediately.
 3. Worker publishes `ChatEvent{message}` to `chat.events`.
 4. Worker replies. The API returns `201` (`POST /messages`) or the status report
-   (`POST /status`) without waiting for H2.
+   (`POST /status`) without waiting for PostgreSQL.
 5. API's event stream pushes the message to every local SSE subscriber.
 
 `STATUS` is the same write path with the status message text. The status report now
@@ -254,6 +259,9 @@ New metrics (Prometheus text endpoint already exists on each container):
 | chat | `archlabs_persist_records_produced_total{kind}` | counter | async persistence output |
 | storage | `archlabs_persist_records_consumed_total{kind}` | counter | async persistence input |
 | storage | `archlabs_persist_consumer_lag` | gauge | pending persistence records |
+| storage | `archlabs_db_pool_active` | gauge | active PostgreSQL connections |
+| storage | `archlabs_db_query_seconds{operation}` | histogram | PostgreSQL latency |
+| storage | `archlabs_db_errors_total` | counter | failed PostgreSQL operations |
 
 The failover demonstration compares the request rate and
 `archlabs_kafka_command_latency_seconds` before, during, and after
@@ -272,10 +280,16 @@ followed by recovery on chat-1/chat-3.
 - `chat-N` receives `KAFKA_BOOTSTRAP_SERVERS`, `CHAT_ID`, and `STORAGE_TARGETS` (or
   one `STORAGE_HOST`/`STORAGE_PORT`) instead of `ZOOKEEPER_CONNECT`.
 - `api` receives `KAFKA_BOOTSTRAP_SERVERS` and the HTTP/metrics ports.
-- Storage services receive `KAFKA_BOOTSTRAP_SERVERS`, `SHARD_INDEX`, `SHARD_COUNT`
-  and keep their H2 volumes. On startup each storage service resets its `online`
-  flags and replays the compacted `chat.users` partition from the beginning before
-  serving reads, so user presence is rebuilt from Kafka.
+- Add `postgres-1`, `postgres-2`, `postgres-3` on the internal `backend` network with
+  a named volume each, a healthcheck and no published ports.
+- Storage services receive `KAFKA_BOOTSTRAP_SERVERS`, `SHARD_INDEX`, `SHARD_COUNT`,
+  `ARCHLABS_DB_URL=jdbc:postgresql://postgres-N:5432/chat`, `ARCHLABS_DB_USER` and
+  `ARCHLABS_DB_PASSWORD`. They no longer mount H2 volumes. On startup each storage
+  service applies the schema migrations, resets its `online` flags and replays the
+  compacted `chat.users` partition from the beginning before serving reads, so user
+  presence is rebuilt from Kafka.
+- Remove the H2 dependency from the build. The database is always created empty; no
+  migration or import step is provided.
 
 The `coordination` module and its ZooKeeper dependencies are removed from the
 reactor and from `api`/`chat-service` dependencies once the Kafka path is in place.
@@ -291,8 +305,12 @@ reactor and from `api`/`chat-service` dependencies once the Kafka path is in pla
 - `WriteBehindStorageTest`: message id determinism, explicit persistence partition,
   offline recipient filtering, duplicate insert ignored.
 - `UserStateStoreTest`: compacted-topic replay, offline/online transitions, settings.
-- Existing core/storage/HTTP tests remain green with the legacy gRPC/in-process
-  gateway; the HTTP contract is unchanged.
+- Storage tests run against a real PostgreSQL started by embedded-postgres (Zonky) so
+  `mvn test` stays Docker-free. The tests cover schema creation from migrations,
+  idempotent `ON CONFLICT` inserts, `MERGE`-equivalent user state, restart and
+  concurrent appends.
+- Existing core/HTTP tests remain green with the legacy gRPC/in-process gateway; the
+  HTTP contract is unchanged.
 - A Docker Compose failover script (`perf/failover.sh`) starts load, stops `chat-2`,
   keeps sending, and records errors plus Prometheus metrics. Manual acceptance:
   zero lost sends, a visible dip, and recovery without restarting `api`.
@@ -303,14 +321,17 @@ reactor and from `api`/`chat-service` dependencies once the Kafka path is in pla
   uses one broker; production would need replication. This replaces one hard
   dependency (ZooKeeper) with another (Kafka).
 - **Two-hop latency.** Every command waits for produce, consume, process, produce,
-  consume. Throughput improves on writes because H2 is off the path, but per-request
-  latency may be higher than direct gRPC.
+  consume. Throughput improves on writes because the database is off the path, but
+  per-request latency may be higher than direct gRPC.
+- **External database latency and pool pressure.** PostgreSQL adds a network hop and
+  connection limits. The persistence consumer is the only writer, and reads use a
+  bounded HikariCP pool; slow queries must not block Kafka consumption.
 - **Read-after-write lag.** History can miss the newest send until the storage
   consumer commits it. Pending notifications can lag for the same reason.
 - **Local state memory.** Every worker replays the compacted user topic, so memory
   grows with the number of known users. The lab uses a small user set.
 - **At-least-once duplicates.** Deterministic ids make message appends idempotent, but
   a client retry with a new request id creates a second message.
-- **Storage shard failure.** A down storage shard delays persistence for its users;
-  the chat command path still accepts messages. This is out of scope but should be
-  documented.
+- **Storage shard failure.** A down storage shard or PostgreSQL instance delays
+  persistence for its users; the chat command path still accepts messages. This is out
+  of scope but should be documented.
