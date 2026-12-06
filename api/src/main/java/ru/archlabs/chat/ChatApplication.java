@@ -50,7 +50,7 @@ public final class ChatApplication {
         String bootstrap = System.getenv().getOrDefault("KAFKA_BOOTSTRAP_SERVERS", "");
         if (!bootstrap.isBlank()) {
             int partitions = intEnv("CHAT_PARTITIONS", KafkaTopics.PARTITIONS);
-            int timeout = intEnv("CHAT_REPLY_TIMEOUT_MS", 10000);
+            int timeout = intEnv("CHAT_REPLY_TIMEOUT_MS", 30000);
             TopicInitializer.ensureTopics(bootstrap, partitions);
             return new KafkaChatGateway(bootstrap, partitions, Duration.ofMillis(timeout));
         }

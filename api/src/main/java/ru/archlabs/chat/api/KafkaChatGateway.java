@@ -196,14 +196,17 @@ public final class KafkaChatGateway implements ChatGateway {
         metrics.kafkaInflight(inflight.incrementAndGet());
         boolean ok = false;
         try {
-            CompletableFuture<ChatReply> future = bus.submit(command);
-            ChatReply reply = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
-            if (!reply.getOk()) {
-                throw mapError(reply);
+            try {
+                ChatReply reply = getReply(bus.submit(command), command);
+                ok = true;
+                return reply;
+            } catch (TimeoutException first) {
+                bus.cancel(command.getRequestId());
+                ChatReply reply = getReply(bus.submit(command), command);
+                ok = true;
+                return reply;
             }
-            ok = true;
-            return reply;
-        } catch (TimeoutException exception) {
+        } catch (TimeoutException second) {
             bus.cancel(command.getRequestId());
             throw new ChatUnavailableException("Chat command timed out: " + command.getOperation());
         } catch (InterruptedException exception) {
@@ -220,6 +223,16 @@ public final class KafkaChatGateway implements ChatGateway {
             metrics.kafkaLatency(operation, (System.nanoTime() - start) / 1_000_000_000.0);
             metrics.kafkaInflight(inflight.decrementAndGet());
         }
+    }
+
+    private ChatReply getReply(
+            CompletableFuture<ChatReply> future, ChatCommand command)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        ChatReply reply = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        if (!reply.getOk()) {
+            throw mapError(reply);
+        }
+        return reply;
     }
 
     private static ChatCommand command(

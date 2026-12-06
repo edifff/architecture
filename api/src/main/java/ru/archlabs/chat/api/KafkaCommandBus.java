@@ -1,18 +1,22 @@
 package ru.archlabs.chat.api;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
@@ -46,7 +50,31 @@ public final class KafkaCommandBus implements CommandBus {
         this.producer = KafkaClients.producer(bootstrap);
         this.consumer =
                 KafkaClients.consumer(bootstrap, "api-replies-" + UUID.randomUUID());
-        this.consumer.subscribe(java.util.List.of(KafkaTopics.REPLIES));
+        CountDownLatch assigned = new CountDownLatch(1);
+        AtomicBoolean firstAssignment = new AtomicBoolean(true);
+        this.consumer.subscribe(
+                List.of(KafkaTopics.REPLIES),
+                new ConsumerRebalanceListener() {
+                    @Override
+                    public void onPartitionsAssigned(
+                            java.util.Collection<TopicPartition> partitions) {
+                        if (firstAssignment.compareAndSet(true, false)) {
+                            consumer.seekToEnd(partitions);
+                        }
+                        assigned.countDown();
+                    }
+
+                    @Override
+                    public void onPartitionsRevoked(
+                            java.util.Collection<TopicPartition> partitions) {
+                    }
+                });
+        consumer.poll(POLL_TIMEOUT);
+        try {
+            assigned.await(10L, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
         running.set(true);
         thread = new Thread(this::loop, "api-replies");
         thread.start();

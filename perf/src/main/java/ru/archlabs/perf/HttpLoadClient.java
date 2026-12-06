@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -43,11 +44,20 @@ public final class HttpLoadClient {
         for (int i = 0; i < users; i++) {
             names.add("load-" + run + "-" + i);
         }
-        for (String name : names) {
-            post(client, base + "/sessions/" + name, "");
+        final String apiBase = base;
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (String name : names) {
+                executor.submit(
+                        () -> {
+                            post(client, apiBase + "/sessions/" + name, "");
+                            return null;
+                        });
+            }
         }
 
         AtomicInteger errors = new AtomicInteger();
+        ConcurrentHashMap<String, AtomicInteger> failures =
+                new ConcurrentHashMap<String, AtomicInteger>();
         long started = System.nanoTime();
         String endpoint = base;
         int perUser = messages;
@@ -64,10 +74,18 @@ public final class HttpLoadClient {
                                                     "{\"text\":\"load-" + name + "-" + i + "\"}");
                                     if (response.statusCode() != 201) {
                                         errors.incrementAndGet();
+                                        failures.computeIfAbsent(
+                                                        "http-" + response.statusCode(),
+                                                        key -> new AtomicInteger())
+                                                .incrementAndGet();
                                     }
                                 }
                             } catch (Exception exception) {
                                 errors.incrementAndGet();
+                                failures.computeIfAbsent(
+                                                exception.getClass().getSimpleName(),
+                                                key -> new AtomicInteger())
+                                        .incrementAndGet();
                             }
                         });
             }
@@ -78,6 +96,7 @@ public final class HttpLoadClient {
         System.out.printf(
                 "users=%d messages=%d total=%d duration_ms=%d rps=%.1f errors=%d%n",
                 users, messages, total, elapsed / 1_000_000, total / seconds, errors.get());
+        System.out.println("failures=" + failures);
 
         for (String name : names) {
             delete(client, base + "/sessions/" + name);
