@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package archlabs.messaging;
+
+option java_package = "ru.archlabs.proto.messaging";
+option java_multiple_files = true;
+
+import "common.proto";
+import "chat.proto";
+
+enum Operation {
+  CONNECT = 0;
+  DISCONNECT = 1;
+  SEND = 2;
+  STATUS = 3;
+  HISTORY = 4;
+  SET_NOTIFICATIONS = 5;
+  GET_USER = 6;
+  PENDING = 7;
+  ACK = 8;
+}
+
+message ChatCommand {
+  string request_id = 1;
+  Operation operation = 2;
+  string user = 3;
+  string text = 4;
+  int32 limit = 5;
+  bool enabled = 6;
+  repeated int64 notification_ids = 7;
+}
+
+message ChatReply {
+  string request_id = 1;
+  bool ok = 2;
+  string error_code = 3;
+  string error_message = 4;
+  archlabs.common.UserState user = 5;
+  archlabs.common.ChatMessage message = 6;
+  repeated archlabs.common.ChatMessage messages = 7;
+  repeated archlabs.common.ChatNotification notifications = 8;
+  archlabs.chat.DeliveryReport report = 9;
+}
+
+message ChatEvent {
+  archlabs.common.ChatMessage message = 1;
+  string target_user = 2;
+  bool broadcast = 3;
+}
+
+message UserStateEvent {
+  string user = 1;
+  bool online = 2;
+  bool notifications_enabled = 3;
+  int64 last_seen_epoch_millis = 4;
+}
+
+message MessagePersist {
+  archlabs.common.ChatMessage message = 1;
+}
+
+message NotificationPersist {
+  string recipient = 1;
+  int64 notification_id = 2;
+  archlabs.common.ChatMessage message = 3;
+}
+
+message AckPersist {
+  string recipient = 1;
+  repeated int64 notification_ids = 2;
+}
