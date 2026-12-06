@@ -87,6 +87,18 @@ final class PostgresChatStorageTest {
     }
 
     @Test
+    void historyOrdersByCreatedAtNotHashedId() {
+        PostgresChatStorage storage = new PostgresChatStorage(dataSource, 0, 1);
+        storage.initialize();
+        storage.insertMessageIfAbsent(
+                new Message(100L, "alice", "old", Instant.ofEpochMilli(1000)));
+        storage.insertMessageIfAbsent(
+                new Message(1L, "alice", "new", Instant.ofEpochMilli(2000)));
+
+        Assertions.assertEquals("new", storage.history(1).getFirst().text());
+    }
+
+    @Test
     void committedMessagesSurviveReopen() {
         Instant at = Instant.ofEpochMilli(1000);
         PostgresChatStorage first = new PostgresChatStorage(dataSource, 0, 1);

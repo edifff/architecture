@@ -233,7 +233,8 @@ public final class PostgresChatStorage implements ChatStorage, PersistenceSink {
                         connection.prepareStatement(
                                 "SELECT "
                                         + MESSAGE_COLUMNS
-                                        + " FROM messages ORDER BY id DESC LIMIT ?")) {
+                                        + " FROM messages ORDER BY created_at DESC, id DESC "
+                                        + "LIMIT ?")) {
             statement.setInt(1, limit);
             try (ResultSet result = statement.executeQuery()) {
                 ArrayList<Message> messages = new ArrayList<Message>();
