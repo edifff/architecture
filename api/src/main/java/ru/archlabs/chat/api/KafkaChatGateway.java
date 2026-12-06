@@ -49,7 +49,11 @@ public final class KafkaChatGateway implements ChatGateway {
      * @param timeout reply timeout
      */
     public KafkaChatGateway(String bootstrap, int partitions, Duration timeout) {
-        this(new KafkaCommandBus(bootstrap), new KafkaEventStream(bootstrap), partitions, timeout);
+        this(
+                new KafkaCommandBus(bootstrap, partitions),
+                new KafkaEventStream(bootstrap),
+                partitions,
+                timeout);
     }
 
     KafkaChatGateway(

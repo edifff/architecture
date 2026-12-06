@@ -9,12 +9,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.kafka.clients.consumer.Consumer;
-import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.TopicPartition;
 
 import ru.archlabs.chat.messaging.KafkaClients;
 import ru.archlabs.chat.messaging.KafkaTopics;
@@ -34,31 +32,21 @@ public final class KafkaCommandBus implements CommandBus {
     private final Map<String, CompletableFuture<ChatReply>> pending =
             new ConcurrentHashMap<String, CompletableFuture<ChatReply>>();
     private final AtomicBoolean running = new AtomicBoolean();
+    private final int partitions;
     private Thread thread;
 
     /**
      * Creates and starts a request/reply bus.
      *
      * @param bootstrap Kafka bootstrap servers
+     * @param partitions command partition count
      */
-    public KafkaCommandBus(String bootstrap) {
+    public KafkaCommandBus(String bootstrap, int partitions) {
+        this.partitions = partitions;
         this.producer = KafkaClients.producer(bootstrap);
         this.consumer =
                 KafkaClients.consumer(bootstrap, "api-replies-" + UUID.randomUUID());
-        this.consumer.subscribe(
-                java.util.List.of(KafkaTopics.REPLIES),
-                new ConsumerRebalanceListener() {
-                    @Override
-                    public void onPartitionsAssigned(
-                            java.util.Collection<TopicPartition> partitions) {
-                        consumer.seekToEnd(partitions);
-                    }
-
-                    @Override
-                    public void onPartitionsRevoked(
-                            java.util.Collection<TopicPartition> partitions) {
-                    }
-                });
+        this.consumer.subscribe(java.util.List.of(KafkaTopics.REPLIES));
         running.set(true);
         thread = new Thread(this::loop, "api-replies");
         thread.start();
@@ -68,8 +56,7 @@ public final class KafkaCommandBus implements CommandBus {
     public CompletableFuture<ChatReply> submit(ChatCommand command) {
         CompletableFuture<ChatReply> future = new CompletableFuture<ChatReply>();
         pending.put(command.getRequestId(), future);
-        int partition =
-                Partitions.shardOf(command.getUser(), KafkaTopics.PARTITIONS);
+        int partition = Partitions.shardOf(command.getUser(), partitions);
         try {
             producer.send(
                             new ProducerRecord<String, byte[]>(
