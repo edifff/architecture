@@ -112,15 +112,23 @@ event: message
 data: {"id":1,"sender":"bob","text":"hello","createdAt":"..."}
 ```
 
-Errors use `{"error":"..."}` and map validation to `400`, duplicate/closed sessions to
-`409`, unknown users to `404`, no available worker or a reply timeout to `503`, and
-unexpected failures to `500`.
+Errors use `{"error":"..."}` and map validation to `400`, unknown users to `404`, no
+available worker or a reply timeout to `503`, and unexpected failures to `500`. The legacy
+gateway also maps duplicate/closed sessions to `409`; the Kafka handler resumes or creates
+sessions instead, so a few statuses differ:
+
+- a repeated `POST /sessions/{user}` returns `201` (it resumes the session) instead of
+  `409`;
+- `POST /messages/{user}` and `POST /status/{user}` create an unknown user and return
+  `201`/`200`;
+- `DELETE /sessions/{unknown}` returns `204`;
+- a known but offline user gets `409` from history, notification settings, and events.
 
 `GET /shards/{user}` no longer reads a ZooKeeper assignment. It returns the Kafka
 partition that owns the user:
 
 ```json
-{"user":"alice","shard":"1","shardCount":3}
+{"user":"alice","shard":"2","shardCount":3}
 ```
 
 `shardCount` comes from `CHAT_PARTITIONS` and `shard` is the FNV-1a partition index. This
@@ -140,8 +148,9 @@ would move between workers on a rebalance.
 | `chat.acks` | 3 | recipient | delete | chat worker | storage-N, partition N |
 
 `TopicInitializer` creates the topics idempotently on startup (three partitions,
-replication factor 1). The partition count must match `CHAT_PARTITIONS` and the number of
-storage shards.
+replication factor 1). Keep `CHAT_PARTITIONS=3`: the command worker publishes replies to
+the fixed `KafkaTopics.PARTITIONS` (3), and `SHARD_COUNT` must equal the topic partition
+count so storage shard N consumes partition N.
 
 Client settings in `KafkaClients`:
 
@@ -236,8 +245,10 @@ Writes are applied only by the partition-N persistence consumer:
 | `chat.acks` | `markNotificationDelivered` | update by notification id |
 
 On startup the shard clears its presence flags and replays its partition of the compacted
-`chat.users` topic, so `online` is rebuilt from Kafka rather than from a stale row. The
-consumer commits after each record; a failed record is retried from the same offset.
+`chat.users` topic, so `online` is rebuilt from Kafka rather than from a stale row. A
+crashed worker publishes no offline event, so a user whose last `chat.users` record was
+`online = true` can be restored as online after a storage restart. The consumer commits
+after each record; a failed record is retried from the same offset.
 
 Messages live on the sender's shard, notifications and acknowledgements on the recipient's
 shard, and user rows on the user's shard. History fans out because the sender's shard is
@@ -451,6 +462,10 @@ histogram_quantile(0.95, rate(archlabs_kafka_command_latency_seconds_bucket[1m])
 - A down storage shard delays persistence for its users; the command path still replies.
 - Every worker replays the compacted `chat.users` topic, so memory grows with the number of
   known users.
+- A poison command or persistence record blocks its partition: both consumers seek back to
+  the failed offset and retry forever, with no backoff or dead-letter topic.
+- The healthcheck is process liveness only. `/metrics` returns `200` even when Kafka or
+  PostgreSQL is unreachable.
 
 ## Previous lab (history): ZooKeeper and H2
 
