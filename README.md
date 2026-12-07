@@ -1,15 +1,14 @@
 # Arch Labs: Chat System
 
-> **Kafka/PostgreSQL branch:** the runtime now uses Kafka for command distribution and
-> PostgreSQL for storage. ZooKeeper and H2 are removed. The ZooKeeper/H2 sections below
-> describe the previous lab and are kept for history. See
-> `docs/superpowers/specs/2026-12-06-kafka-failover-design.md` for the current design.
+A layered chat system. The runtime on this branch uses Kafka for command distribution and
+PostgreSQL for storage: the input container (`api`) publishes every client command to
+Kafka, a consumer group of `chat-service` workers executes it, and the storage containers
+persist the resulting events into three PostgreSQL shards. The API owns the HTTP and SSE
+connections, so chat workers can die and be replaced during a consumer-group rebalance
+without closing client streams.
 
-A layered chat system. The input container exposes Netty HTTP/SSE, the domain container
-serves gRPC, and the storage container owns an embedded H2 database. The chat and storage
-layers are sharded by user into three identical stacks, with the input container acting
-as the scatter-gather aggregator and proposing each user key to ZooKeeper, where the chat
-services elect its owner.
+ZooKeeper and H2 belonged to the previous lab and are no longer part of the runtime. The
+historical design is summarized at the end of this file.
 
 ## Code style
 
@@ -17,63 +16,80 @@ services elect its owner.
 mvn checkstyle:check
 ```
 
-Checkstyle runs during `validate`; `var` is forbidden. The project intentionally uses
-no Javadoc comments, so Javadoc checks and repeated-string checks in tests are
-suppressed in `suppressions.xml`.
+Checkstyle runs during `validate`; `var` is forbidden. The project intentionally uses no
+Javadoc comments, so Javadoc checks and repeated-string checks in tests are suppressed in
+`suppressions.xml`.
 
 ## Architecture
 
 ```text
-api (Netty HTTP/SSE + Facades) --gRPC chat.proto--> chat (domain)
-chat (domain) --gRPC storage.proto--> storage (JDBC/H2) --JDBC--> H2 file
-api --key proposals--> ZooKeeper
-chat --votes and ephemeral online-session load--> ZooKeeper
+HTTP/SSE clients
+        |
+        v
++------------------------- api (input) --------------------------+
+| Netty HTTP/SSE, ChatFacades, JSON                               |
+| KafkaChatGateway                                                |
+|   produce chat.commands  (key = user, FNV-1a partition)         |
+|   consume chat.replies   (unique group per API instance)        |
+|   consume chat.events    (unique group per API instance) -> SSE |
++-----------------+------------------------------+-----------------+
+                  | commands                     ^ replies
+                  v                              |
++------------------------------ Kafka ----------------------------+
+| chat.commands | chat.replies | chat.events                      |
+| chat.users (compacted) | chat.persist.messages                 |
+| chat.persist.notifications | chat.acks                        |
++------+------------------+------------------+---------------------+
+       |                  |                  |
+       v                  v                  v
+   chat-1             chat-2             chat-3      group "chat-service"
+   local UserStateStore replayed from chat.users
+   command handler, session map, event and persistence publishers
+       |  gRPC reads (FNV(user)) and persistence (FNV(key))
+       v
+ storage-1          storage-2          storage-3
+ (partition 0)      (partition 1)      (partition 2)
+       |                  |                  |
+       v                  v                  v
+  postgres-1         postgres-2         postgres-3
 ```
 
-| Layer | Module / container | Responsibility | Contract |
-| --- | --- | --- | --- |
-| Input | `api` / `api` | Netty HTTP/SSE, Facade parsing, validation, protobuf conversion | `chat.proto` |
-| Domain | `chat-service` / `chat-N` | sessions, delivery, notification fan-out | `chat.proto`, `storage.proto` |
-| Storage | `storage-service` / `storage-N` | JDBC/H2, transactions, crash recovery | `storage.proto` |
-| Contracts | `proto` | protobuf schemas and gRPC codegen | — |
-| Core | `core` | domain records, policies, in-memory adapter, metrics | — |
-| Coordination | `coordination` | Curator client, key election, live service nodes | ZooKeeper |
+| Layer | Module / container | Responsibility |
+| --- | --- | --- |
+| Input | `api` / `api` | Netty HTTP/SSE, facades, validation, JSON, Kafka request/reply |
+| Domain | `chat-service` / `chat-N` | command workers, session state, delivery policy, event publishing |
+| Storage | `storage-service` / `storage-N` | gRPC read model, Kafka persistence consumers, PostgreSQL via JDBC |
+| Contracts | `proto` | `common.proto`, `chat.proto`, `storage.proto`, `messaging.proto` |
+| Messaging | `messaging` | topic names, Kafka clients, FNV-1a partitions, topic creation |
+| Core | `core` | domain records, policies, in-memory adapter, metrics |
+| Deployment | `compose.yaml`, `Dockerfile` | one image per module (`MODULE` build arg) |
+
+The `coordination` module and its ZooKeeper/Curator dependencies were removed from the
+reactor.
 
 ### Contracts
 
-- `proto/common.proto` — `ChatMessage`, `UserState`, `ChatNotification`, `Empty`.
-- `proto/chat.proto` — `ChatService` with `Connect`, `Disconnect`, `Send`, `Deliver`,
-  `SendStatus`, `History`, `LocalHistory`, `SetNotifications`, `GetUser`, and
+- `proto/src/main/proto/common.proto` — `ChatMessage`, `UserState`, `ChatNotification`,
+  `Empty`.
+- `proto/src/main/proto/chat.proto` — `ChatService` with `Connect`, `Disconnect`, `Send`,
+  `Deliver`, `SendStatus`, `History`, `LocalHistory`, `SetNotifications`, `GetUser`, and
   server-streaming `Subscribe`.
-- `proto/storage.proto` — `StorageService` with presence, message, history, outbox, and
-  acknowledgement operations.
+- `proto/src/main/proto/storage.proto` — `StorageService` with presence, message, history,
+  outbox, and acknowledgement operations.
+- `proto/src/main/proto/messaging.proto` — `ChatCommand`/`ChatReply` (`CONNECT`,
+  `DISCONNECT`, `SEND`, `STATUS`, `HISTORY`, `SET_NOTIFICATIONS`, `GET_USER`, `PENDING`,
+  `ACK`), `ChatEvent`, `UserStateEvent`, `MessagePersist`, `NotificationPersist`,
+  `AckPersist`.
 
-`ChatGrpcService` maps domain failures to gRPC statuses. `GrpcChatStorage` maps them
-back to domain exceptions for the chat layer. `GrpcChatGateway` does the same for the
-api layer, so HTTP status mapping stays independent of protobuf details.
+`ChatGateway` is the seam between HTTP and the runtime. `KafkaChatGateway`,
+`GrpcChatGateway`, and `ShardedChatGateway` all implement it, so facades and handlers do
+not depend on the transport. `ChatApplication` selects one at startup:
 
-### Input element
+- `KAFKA_BOOTSTRAP_SERVERS` set — Kafka command/reply runtime (used by compose);
+- otherwise `CHAT_SHARDS` set — deterministic FNV-1a fan-out to gRPC shards (legacy);
+- otherwise — one chat target at `CHAT_HOST:CHAT_PORT` (legacy layered deployment).
 
-The input element is the `ChatFacades` group: one facade for sessions, messages,
-notifications, and users. A facade parses JSON, validates it, and converts it into the
-internal command represented by `ChatGateway`. In the layered deployment
-`GrpcChatGateway` converts that internal call into a protobuf request; in the sharded
-deployment `ShardedChatGateway` routes and aggregates across chat shards.
-
-| Category | Facade | Netty handler |
-| --- | --- | --- |
-| Sessions | `SessionFacade` | `SessionsHandler` |
-| Messages | `MessageFacade` | `MessagesHandler` |
-| Notifications | `NotificationFacade` | `NotificationsHandler` |
-| Users | `UserFacade` | `UsersHandler` |
-| Event stream | `NotificationFacade` | `EventsHandler` |
-| Shard assignment | `ShardFacade` | `ShardHandler` |
-
-`ChatFacades` groups the facades. `ChatRequestRouter` chooses a route by method and
-path, and `ResponseWriter` owns HTTP serialization. The HTTP layer depends on
-`ChatGateway`, not on Netty internals or storage.
-
-### Protocol
+## HTTP API
 
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
@@ -84,10 +100,12 @@ path, and `ResponseWriter` owns HTTP serialization. The HTTP layer depends on
 | `GET` | `/messages/{user}?limit=50` | — | `200` + message array |
 | `PUT` | `/notifications/{user}` | `{"enabled":true}` | `204` |
 | `GET` | `/events/{user}` | — | `200` + `text/event-stream` |
-| `POST` | `/status/{user}` | `{"text":"..."}` | `200` + aggregated status report |
-| `GET` | `/shards/{user}` | — | `200` + deterministic shard assignment |
+| `POST` | `/status/{user}` | `{"text":"..."}` | `200` + status report |
+| `GET` | `/shards/{user}` | — | `200` + partition assignment |
 
-The event stream sends:
+The history limit defaults to `50` and is capped at `1000`.
+
+The event stream sends the message JSON on the `message` event:
 
 ```text
 event: message
@@ -95,337 +113,363 @@ data: {"id":1,"sender":"bob","text":"hello","createdAt":"..."}
 ```
 
 Errors use `{"error":"..."}` and map validation to `400`, duplicate/closed sessions to
-`409`, unknown users to `404`, no eligible processing service to `503`, and unexpected
-failures to `500`.
+`409`, unknown users to `404`, no available worker or a reply timeout to `503`, and
+unexpected failures to `500`.
 
-## Server-initiated load sharing with ZooKeeper
-
-The layered system is split into three identical chat/storage stacks. The user is the
-request key. The input container does not choose a shard: it proposes the key in
-ZooKeeper, and the chat services vote for the right to serve it.
-
-```text
-                         ┌──────────────────────────── api (input) ──────────────────────────┐
-HTTP/SSE clients ───────►│ Facade: propose key; chat services vote in ZooKeeper               │
-                         │ per-user calls ──► elected shard    general calls ──► all shards   │
-                         └───────┬───────────────────┬───────────────────┬───────────────────┘
-                                 │ gRPC              │ gRPC              │ gRPC
-                           chat-1│             chat-2│             chat-3│
-                                 │ gRPC              │ gRPC              │ gRPC
-                         storage-1            storage-2            storage-3
-                                 │ JDBC              │ JDBC              │ JDBC
-                          H2 volume 1          H2 volume 2          H2 volume 3
-```
-
-### ZooKeeper layout
-
-| Path | Mode | Data | Written by |
-| --- | --- | --- | --- |
-| `/archlabs/services/chat-N` | ephemeral | `host\nport\nonlineUsers` | each chat service |
-| `/archlabs/keys/<base64url(user)>` | persistent | empty = voting, `chat-N` = owner | the api facade and the winning chat service |
-| `/archlabs/elections/<base64url(user)>/vote-...` | ephemeral sequential | `chat-N:onlineUsers` | every chat service that votes |
-
-Each chat service publishes its current online-session count once per second. The node
-is ephemeral, so a stopped container disappears from the directory automatically. The
-`base64url` key encoding keeps arbitrary user names valid as znode names.
-
-### Election flow
-
-1. Read `/archlabs/keys/<base64url(user)>`. If it already contains a service id, use it.
-2. Otherwise create an empty persistent key. This is the facade's only routing action.
-3. Every chat service watches `/archlabs/keys`. On a new empty key, a service with
-   `onlineUsers < CHAT_CAPACITY` creates an ephemeral sequential vote under
-   `/archlabs/elections/<base64url(user)>/` with its id and current load. A full service
-   abstains.
-4. After a short vote window (200 ms by default), every voter reads the candidacies and
-   picks the one with the smallest `onlineUsers`; ties go to the lexicographically
-   smaller service id.
-5. The winner writes its id into the key with `setData().withVersion(0)`. Exactly one
-   service can win; the others see the version conflict and read the winner.
-6. The facade polls the key until it becomes non-empty, then routes the request. The
-   first request for a key pays the vote window; later requests read the stored owner.
-
-If no winner appears within `CHAT_ASSIGNMENT_TIMEOUT_MS` (default 5000), the facade
-deletes the still-empty key with a versioned delete and returns `503`. The next request
-proposes the key again and starts a fresh election.
-
-Assignments are persistent, so they survive api restarts. The named ZooKeeper volume
-also keeps them across `docker compose restart`. `GET /shards/{user}` returns the stored
-assignment; calling it for a new user triggers an election even before the first session.
-
-Inspection:
-
-```shell
-docker compose exec zookeeper zkCli.sh -server localhost:2181 ls /archlabs/services
-docker compose exec zookeeper zkCli.sh -server localhost:2181 ls /archlabs/elections
-docker compose exec zookeeper zkCli.sh -server localhost:2181 get /archlabs/services/chat-1
-docker compose exec zookeeper zkCli.sh -server localhost:2181 get /archlabs/keys/YWxpY2U
-```
-
-`YWxpY2U` is the base64url encoding of `alice`. To forget all assignments and let the
-services elect owners again:
-
-```shell
-docker compose exec zookeeper zkCli.sh -server localhost:2181 deleteall /archlabs/keys
-docker compose exec zookeeper zkCli.sh -server localhost:2181 deleteall /archlabs/elections
-```
-
-The facade recreates `/archlabs/keys` on the next proposal. Live chat services also
-recreate `/archlabs/elections` when they vote.
-
-### Live load demonstration
-
-With the stack running, connect users one second apart so each service sees the updated
-online count before the next election:
-
-```shell
-for user in alice bob carol dave eve frank; do
-  curl -s -X POST "http://localhost:8080/sessions/$user" >/dev/null
-  sleep 1
-done
-docker compose exec zookeeper zkCli.sh -server localhost:2181 ls /archlabs/services
-docker compose exec zookeeper zkCli.sh -server localhost:2181 get /archlabs/services/chat-1
-```
-
-The `onlineUsers` field follows the number of connected users per shard. The winner of
-each election is the least loaded **voter**, not a service chosen by the facade.
-
-Compose sets `CHAT_CAPACITY=3` per chat service. A service at capacity stops voting; once
-all three are full, a new key waits for the assignment timeout and returns `503`. Raise
-`CHAT_CAPACITY` in `compose.yaml` for longer demos.
-
-### Deterministic fallback
-
-Set `ZOOKEEPER_CONNECT` to empty and keep `CHAT_SHARDS` to get the previous FNV-1a
-mapping. The list must be identical and in the same order on every api replica. Each
-entry is `host:port`, or `id@host:port` when the report id should differ from the host:
-`CHAT_SHARDS=chat-1@chat-1:9091,chat-2@chat-2:9091,chat-3@chat-3:9091`. The compose
-deployment always uses ZooKeeper.
-
-### Failure behaviour
-
-- ZooKeeper is a hard dependency for per-key routing. If it is unreachable, user-scoped
-  requests return `500`.
-- No service votes when all services are at `CHAT_CAPACITY`; the facade times out,
-  removes the pending key, and returns `503`. A later request starts a new election.
-- A chat service that stops disappears from `/archlabs/services` and stops voting. Keys
-  already assigned to it keep failing until it returns; assignments are not moved
-  automatically. This is the manual part of the load sharing.
-- Fan-out calls still include every configured shard, so one stopped shard fails
-  `history` and `status` even if no new key is assigned there. That is the same fail-fast
-  behaviour as the earlier labs.
-- Removing a shard from `CHAT_SHARDS` while its keys are still assigned makes those keys
-  fail with “assigned to an unavailable shard”. Delete the assignments before changing
-  the shard list.
-
-### How a request flows
-
-| Request | Input element behaviour |
-| --- | --- |
-| session, user, notification preference, subscription | one sub-request to the chat service assigned to `user` |
-| send a message | store and deliver on `assigned(sender)`, then fan out `Deliver` to the other shards |
-| history | validate the session on `assigned(user)`, fetch `LocalHistory` from every shard, merge and trim by time |
-| status to all chats | one `SendStatus` plus `Deliver` on every other shard, then aggregate the reports |
-
-The assigned service is read from ZooKeeper on every per-key call; a missing key is
-proposed by the facade and elected by the chat services on first use.
-
-The input container waits for all parallel gRPC calls with `CompletableFuture.join()`
-before it writes the HTTP response. The fan-out runs on virtual threads. A request
-either returns a complete aggregate or a mapped error, so the caller never sees a
-half-built response.
-
-### General operation: status for every chat
-
-`POST /status/{user}` sends a status message from the user to every chat in the system.
-The chat option models one shared room, so every user's chat is a view of the same
-conversation and the set of chats related to the user is the set of all user chats. This
-is exactly the operation that cannot be served by one shard, so it exercises the whole
-pattern: the input element splits it into one sub-request per shard, every shard applies
-it to the chats it owns and reports counters, and the input element combines the
-per-shard counters into one response.
-
-```shell
-curl -X POST http://localhost:8080/status/alice \
-  -H 'Content-Type: application/json' -d '{"text":"maintenance at 22:00"}'
-```
+`GET /shards/{user}` no longer reads a ZooKeeper assignment. It returns the Kafka
+partition that owns the user:
 
 ```json
-{
-  "sender": "alice",
-  "message": {"id": 7, "sender": "alice", "text": "maintenance at 22:00", "createdAt": "..."},
-  "shardCount": 3,
-  "chats": 4,
-  "delivered": 2,
-  "queued": 2,
-  "shards": [
-    {"shard": "chat-3", "chats": 1, "delivered": 1, "queued": 0},
-    {"shard": "chat-1", "chats": 2, "delivered": 1, "queued": 1},
-    {"shard": "chat-2", "chats": 1, "delivered": 0, "queued": 1}
-  ]
-}
+{"user":"alice","shard":"1","shardCount":3}
 ```
 
-`chats` is the number of user chats owned by each shard, `delivered` counts live
-sessions with notifications enabled, and `queued` counts offline users whose pending
-notifications were stored. The message itself is stored once, on the sender's shard;
-other shards keep self-contained notification rows, so cross-shard delivery does not
-need a foreign key to a message owned by another shard.
+`shardCount` comes from `CHAT_PARTITIONS` and `shard` is the FNV-1a partition index. This
+is the same partition that receives `chat.commands` for the user and the one the traffic
+would move between workers on a rebalance.
 
-### Storage shard details
+## Kafka topics
 
-- Each storage container has its own H2 file in its own named volume.
-- Identities are offset per shard: shard `i` starts at `i + 1` and increments by
-  `shardCount`, so message ids stay unique after histories are merged.
-- Notifications copy the message fields (`sender`, `body`, `message_created_at`).
-  A notification can therefore reference a message that lives on a different shard.
-- `StorageMain` reads `SHARD_INDEX`, `SHARD_COUNT`, and `SHARD_ID`; the chat container
-  reads `SHARD_ID` for its delivery reports.
+| Topic | Partitions | Key | Cleanup | Producer | Consumer |
+| --- | ---: | --- | --- | --- | --- |
+| `chat.commands` | 3 | user | delete | api | `chat-service` group |
+| `chat.replies` | 3 | request id | delete | chat worker | every API instance (unique group) |
+| `chat.events` | 3 | user | delete | chat worker | every API instance (unique group) |
+| `chat.users` | 3 | user | **compact** | chat worker | every chat worker (own group) + storage-N, partition N |
+| `chat.persist.messages` | 3 | sender | delete | chat worker | storage-N, partition N |
+| `chat.persist.notifications` | 3 | recipient | delete | chat worker | storage-N, partition N |
+| `chat.acks` | 3 | recipient | delete | chat worker | storage-N, partition N |
 
-### Sharding trade-offs
+`TopicInitializer` creates the topics idempotently on startup (three partitions,
+replication factor 1). The partition count must match `CHAT_PARTITIONS` and the number of
+storage shards.
 
-- Fan-out cost is O(number of shards) per message and per status request.
-- There is no replication inside a shard, so a stopped shard fails the requests whose
-  users it owns; the system shows the pattern, not high availability.
-- New keys are balanced by the services' live online sessions, but existing assignments
-  are never moved. Rebalancing is manual: delete the key and election subtrees and let
-  the services vote again.
-- The first request per key pays the vote window (~200 ms); the facade only proposes the
-  key and waits for the services' decision.
-- Assignments and live service nodes make ZooKeeper a hard dependency of the input
-  layer. The deterministic FNV-1a fallback is still available when ZooKeeper is not set.
-- The input layer keeps no per-user state beyond ZooKeeper, so it can be replicated
-  behind a load balancer without sticky sessions.
+Client settings in `KafkaClients`:
+
+- producers are idempotent with `acks=all`, `max.in.flight.requests.per.connection=1`, and
+  unlimited retries;
+- consumers use manual commits, `auto.offset.reset=earliest`, `session.timeout.ms=6000`,
+  `heartbeat.interval.ms=2000`, and `max.poll.records=50`;
+- the API reply and event consumers seek to the end on their first partition assignment,
+  so a restarted API does not replay old replies or events;
+- `chat.users` consumers replay from the beginning because that topic is compacted and is
+  the authoritative user projection.
+
+`Partitions.shardOf` is the single mapping used everywhere: FNV-1a over the key modulo the
+partition count. Commands and user state are keyed by user, persistence records by sender
+or recipient, and replies by request id. The same user therefore always reaches the same
+command partition and only one live worker owns it at a time.
+
+## Command flows
+
+### Connect
+
+1. The API publishes `CONNECT{user}` to `chat.commands`, keyed by user.
+2. The partition owner resumes an existing local session or creates one, reading the user
+   from `UserStateStore` first and falling back to one storage read.
+3. The worker publishes the updated `UserStateEvent` to `chat.users` with `acks=all` and
+   replies. No storage write happens on this path.
+
+### Send and status
+
+1. The worker ensures a session (it resumes from `UserStateStore` if the partition moved).
+2. It creates a message id deterministically from the command request id (positive 63-bit
+   SHA-256 prefix) and produces `MessagePersist` to `chat.persist.messages`, partitioned by
+   the sender.
+3. For every known user with `online == false` and notifications enabled it produces
+   `NotificationPersist` to `chat.persist.notifications`, partitioned by the recipient.
+   The notification id is derived from `(messageId, recipient)`, so a replayed command
+   produces the same ids.
+4. It publishes `ChatEvent` to `chat.events` and replies immediately. The API returns
+   `201` (or the status report) without waiting for PostgreSQL.
+
+The status response keeps the previous JSON shape but is produced by one worker:
+
+- `chats` — users in that worker's projection;
+- `queued` — offline recipients with notifications enabled;
+- `delivered` — `0` in this runtime, because the API owns SSE fan-out;
+- `shardCount` — `1`, with one report whose `shard` is `"kafka"`.
+
+### History and user reads
+
+- `HISTORY` requires an online session. It fans out to all storage shards through gRPC,
+  merges by `(createdAt, id)`, and returns the last `limit` messages.
+- `GET_USER` reads `UserStateStore` and falls back to the user's storage shard.
+- `SET_NOTIFICATIONS` updates the local projection and publishes a `chat.users` event.
+
+History is a read of the materialized view, so it can lag the newest send until the
+storage consumer applies it. That is an accepted trade-off of the write-behind path.
+
+### SSE and pending notifications
+
+1. `GET /events/{user}` requires an online session, then the API registers a local SSE
+   listener. The listener belongs to the API process, not to a chat worker.
+2. The API sends `PENDING{user}`, writes any returned notifications to that listener, and
+   sends `ACK{ids}`.
+3. Broadcast events reach all local listeners (single-room semantics); targeted events
+   reach one user. The API deduplicates by message id over the last 10,000 events.
+4. Killing a chat worker does not close the SSE socket. The next command for the user is
+   handled by the new partition owner.
+
+### Disconnect
+
+`DISCONNECT` closes the local session, sets `online = false`, and publishes the user event.
+No storage write happens on this path either.
+
+## Storage
+
+Each storage container owns one PostgreSQL 16 database:
+
+- `storage-1` → `postgres-1:5432/chat`, `storage-2` → `postgres-2`, `storage-3` →
+  `postgres-3`;
+- Flyway applies `V1__chat.sql` on startup: `users`, `messages`, `notifications`;
+- `messages_created_idx` supports `ORDER BY created_at DESC, id DESC`; history is ordered
+  by creation time rather than by the hashed id;
+- HikariCP provides the JDBC pool.
+
+Writes are applied only by the partition-N persistence consumer:
+
+| Record | Sink operation | Idempotency |
+| --- | --- | --- |
+| `chat.users` | `mergeUser` | `ON CONFLICT (name) DO UPDATE` |
+| `chat.persist.messages` | `insertMessageIfAbsent` | `ON CONFLICT (id) DO NOTHING` |
+| `chat.persist.notifications` | `insertNotificationIfAbsent` | `ON CONFLICT (id) DO NOTHING` |
+| `chat.acks` | `markNotificationDelivered` | update by notification id |
+
+On startup the shard clears its presence flags and replays its partition of the compacted
+`chat.users` topic, so `online` is rebuilt from Kafka rather than from a stale row. The
+consumer commits after each record; a failed record is retried from the same offset.
+
+Messages live on the sender's shard, notifications and acknowledgements on the recipient's
+shard, and user rows on the user's shard. History fans out because the sender's shard is
+the only place a message is stored.
+
+## Delivery guarantees, failover and retries
+
+- Kafka assigns each command partition to exactly one live consumer. When a worker dies,
+  the broker detects the missed heartbeat and reassigns the partition to a survivor. With
+  the 6 s session timeout and 2 s heartbeat the takeover takes a few seconds.
+- A worker commits a command offset only after the reply was produced and acknowledged
+  with `acks=all`. A crash before the commit replays the command.
+- Deterministic message and notification ids plus `ON CONFLICT DO NOTHING` make replayed
+  writes idempotent. The runtime is at-least-once, not exactly-once: a client retry with a
+  new request id can create a second message.
+- When a reply times out, the API cancels the pending request, retries the same command
+  once with the same request id, and throws `ChatUnavailableException` (`503`) only if the
+  second attempt also times out. `CHAT_REPLY_TIMEOUT_MS` applies per attempt and defaults
+  to `30000`.
+- SSE sockets stay open across worker death because the API owns them. Its Kafka consumers
+  re-subscribe automatically after a rebalance.
+- If a storage shard is down, persistence for its users stalls while the command path keeps
+  replying. Reads that need that shard fail; history fails because it fans out to every
+  shard.
+- Perf measurement of a real stop: `perf/failover.sh` stops `chat-2` under load. With 50
+  users × 100 messages and the stop at 15 s, throughput dropped from about 79 to 55
+  commands/s and the load client reported zero errors. See `perf/README.md`.
+
+`perf/failover.sh 50 20` runs the same check. The script fails if the load client reports
+a single error.
+
+## Sharding and scaling
+
+- Partition count equals storage shard count. The FNV-1a mapping is shared by the API,
+  chat workers, and storage consumers through the `messaging` module.
+- Chat ownership is not stored anywhere. Kafka moves a user's partition to a survivor
+  automatically; there is no persistent assignment to clean up.
+- Storage-N assigns only partition N of the persistence topics, which keeps the
+  one-database-per-user-shard model without ZooKeeper.
+- Adding a worker adds consumer capacity; adding a partition or shard changes the mapping
+  for some users and requires a new topic layout, so keep the counts aligned.
+- All RPC reads from chat to storage are synchronous, but every write is off the request
+  path.
+
+## Configuration
+
+| Component | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| api | `KAFKA_BOOTSTRAP_SERVERS` | empty | enables the Kafka runtime |
+| api | `CHAT_PARTITIONS` | `3` | partitions per topic and FNV modulus |
+| api | `CHAT_REPLY_TIMEOUT_MS` | `30000` | reply wait per attempt |
+| api | `ARCHLABS_HTTP_PORT` | `8080` | Netty HTTP/SSE port |
+| api | `ARCHLABS_METRICS_PORT` | `9100` | metrics and health port |
+| api | `CHAT_SHARDS` | empty | legacy deterministic `id@host:port` list |
+| api | `CHAT_HOST`, `CHAT_PORT` | `localhost`, `9091` | legacy single gRPC target |
+| chat | `KAFKA_BOOTSTRAP_SERVERS` | empty | selects the Kafka runtime |
+| chat | `CHAT_ID` | `chat-1` | worker id used in logs and the state consumer group |
+| chat | `CHAT_PARTITIONS` | `3` | partition count |
+| chat | `STORAGE_TARGETS` | `localhost:9092` | comma-separated storage gRPC targets |
+| chat | `CHAT_METRICS_PORT` | `9101` | metrics and health port |
+| chat | `CHAT_PORT`, `SHARD_INDEX`, `SHARD_ID` | `9091`, `0`, `chat-<index>` | legacy gRPC mode |
+| storage | `STORAGE_PORT` | `9092` | storage gRPC port |
+| storage | `STORAGE_METRICS_PORT` | `9102` | metrics and health port |
+| storage | `SHARD_INDEX`, `SHARD_COUNT` | `0`, `1` | partition and FNV modulus |
+| storage | `SHARD_ID` | `storage-<index>` | report id |
+| storage | `ARCHLABS_DB_URL` | `jdbc:postgresql://localhost:5432/chat-<index>` | JDBC URL |
+| storage | `ARCHLABS_DB_USER`, `ARCHLABS_DB_PASSWORD` | `postgres` | credentials |
+| all | `HEALTH_PORT` | module metrics port | Docker healthcheck target |
 
 ## Run
-
-The only supported deployment is the sharded stack with one database per storage shard:
 
 ```shell
 docker compose up -d --build
 docker compose ps
 ```
 
-Only two ports are published, both on loopback: api `127.0.0.1:8080` and Prometheus
-`127.0.0.1:9090`. ZooKeeper listens on `2181` only inside the `backend` network and owns
-the named `zookeeper-data` volume. Every shard listens on the same internal ports — chat
-gRPC `9091` and metrics `9101`, storage gRPC `9092` and metrics `9102` — on the internal
-`backend` network. Those ports are not reachable from the host: `api` reaches `chat-N`,
-and each chat shard reaches `storage-N`, by service name through Docker's embedded DNS.
-`frontend` carries only the published `api` and `prometheus` endpoints.
+Published ports are loopback-only: api `127.0.0.1:8080` and Prometheus
+`127.0.0.1:9090`. The `kafka` container listens on `9092`, the `postgres-N` containers on
+`5432`, and both are reachable only inside the internal `backend` network. Chat gRPC `9091`
+and storage gRPC `9092` (on the `storage-N` containers) also stay internal; the Kafka
+runtime does not use the chat gRPC port. Metrics and health endpoints are `api:9100`,
+`chat-N:9101`, and `storage-N:9102`.
 
-To inspect the internal network instead of publishing ports:
-
-```shell
-docker compose exec chat-1 getent hosts storage-1   # Docker DNS inside the network
-docker compose exec chat-1 sh                       # debug from inside a container
-curl -s http://127.0.0.1:8080/shards/alice          # still via the single ingress
-```
+Smoke test:
 
 ```shell
-for user in alice bob carol dave; do
+for user in alice bob carol; do
   curl -s -X POST "http://localhost:8080/sessions/$user" >/dev/null
 done
 curl -s http://localhost:8080/shards/alice
-curl -s http://localhost:8080/shards/bob
 curl -s -X POST http://localhost:8080/messages/bob \
-  -H 'Content-Type: application/json' -d '{"text":"across shards"}'
+  -H 'Content-Type: application/json' -d '{"text":"hello from bob"}'
+sleep 1
 curl -s 'http://localhost:8080/messages/alice?limit=10'
-curl -s -X POST http://localhost:8080/status/alice \
-  -H 'Content-Type: application/json' -d '{"text":"maintenance at 22:00"}'
+curl -s -N http://localhost:8080/events/alice
 ```
 
-The `shards` calls show the assignments stored in ZooKeeper; because load is live, two
-new users may land on the same shard until its online count is published. The history
-request proves the input layer merged messages written to different shards. The status
-response shows a non-zero `chats` count on every shard that owns at least one user.
+The one-second pause before history is deliberate: the message is durable in PostgreSQL
+only after the persistence consumer applies it. Without the pause the newest message may
+still be missing.
 
-Persistence check for one shard:
+Inspect the runtime:
 
 ```shell
-curl -s http://localhost:8080/shards/alice       # for example chat-3 / storage-3
-docker compose restart chat-3 storage-3
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --list
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --describe --topic chat.commands
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group chat-service
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group storage-0
+docker compose exec postgres-1 psql -U postgres -d chat -c 'select count(*) from messages'
+```
+
+Restart check: stop a chat worker and connect the same user again; the partition moves to
+a survivor, the session is recreated from `chat.users`, and the API keeps its SSE socket.
+
+```shell
+docker compose stop chat-2
+curl -s -X POST http://localhost:8080/sessions/alice
+docker compose start chat-2
+```
+
+Restart check for storage: PostgreSQL data lives in the named `postgres-N-data` volumes.
+
+```shell
+docker compose restart storage-2 postgres-2
 curl -s -X POST http://localhost:8080/sessions/alice
 curl -s 'http://localhost:8080/messages/alice?limit=10'
 ```
 
-### Tests
+## Tests
 
 ```shell
 mvn test
 docker compose --profile test run --rm tests
 ```
 
-The separate test container runs the full reactor with no Docker-in-Docker dependency
-because the storage tests use embedded H2.
+`mvn test` needs no Docker: `storage-service` starts an embedded PostgreSQL through Zonky.
+The test container runs the same reactor.
 
 | Test | What it proves |
 | --- | --- |
 | `ProtoRoundTripTest` | messages round-trip; service descriptors exist |
-| `InMemoryChatServerTest`, `ChatMetricsTest` | domain behavior, concurrency, metrics |
-| `JdbcChatStorageTest`, `PersistentChatServerTest` | H2, restart, crash recovery, disjoint shard identities |
+| `PartitionsTest` | FNV-1a values match the shared mapping and whitespace is normalized |
+| `InMemoryChatServerTest`, `ChatMetricsTest` | domain behavior, metrics |
+| `ChatServerContractTest` | contract behavior, duplicate connections, concurrent sends |
+| `ChatServerEventStreamTest` | event-stream delivery mode |
+| `MessageIdsTest` | deterministic message and notification ids |
+| `PostgresChatStorageTest`, `PersistentChatServerTest` | Flyway schema, idempotent inserts, history ordering, restart |
+| `KafkaPersistenceConsumerTest` | user, message, notification, and ack records applied to a shard |
 | `StorageGrpcServiceTest` | storage contract over gRPC |
-| `ChatGrpcServiceTest` | domain contract, `Deliver`, `SendStatus`, `LocalHistory` over gRPC |
-| `FacadesTest`, `ChatHttpServerTest`, `GrpcChatGatewayTest` | input parsing, Netty HTTP/SSE, gRPC gateway |
-| `ChatUnavailableHttpTest` | no eligible processing service maps to `503` |
-| `ShardRouterTest`, `DeterministicShardSelector` usage | stable FNV-1a fallback assignments and balanced distribution |
-| `ShardedChatGatewayTest` | three in-process shards: routing, cross-shard live delivery, offline queueing, merged history, aggregated status |
-| `ZooKeeperKeyRegistryTest` | key creation, persistent assignments, live service loads, unusual key names |
-| `ZooKeeperServiceLoadPublisherTest` | ephemeral service node, load updates, removal on close |
-| `ZooKeeperKeyElectionTest` | least-loaded vote wins, full services abstain, current load is used, one winner under concurrency |
-| `ZooKeeperShardSelectorTest` | key proposal, wait for a winner, timeout, stale-shard rejection |
-| `ZooKeeperShardedGatewayTest` | three in-process shards plus embedded ZooKeeper: server-side voting, reuse across a facade restart, end-to-end messaging, all-full timeout |
+| `ChatCommandHandlerTest` | connect/send resume, unknown-user errors, event publishing |
+| `LocalWriteModelChatStorageTest` | local state updates, offline notifications, ack partition key |
+| `UserStateStoreTest` | compacted-topic replay and last-event-wins |
+| `ChatGrpcServiceTest` | legacy domain contract over gRPC |
+| `FacadesTest`, `ChatHttpServerTest` | input parsing, Netty HTTP/SSE |
+| `ChatUnavailableHttpTest` | an unavailable gateway maps to `503` |
+| `KafkaChatGatewayTest` | command/reply correlation, error mapping, retry after timeout |
+| `KafkaEventStreamTest` | duplicate event ids are delivered once |
+| `ShardRouterTest`, `ShardSpecTest` | legacy deterministic shard selection |
+| `ShardedChatGatewayTest` | legacy three-shard routing, delivery, merged history |
 | `InMemoryShardStorageTest` | in-memory shards never generate the same message id |
 
-### Concurrency and failure tests
+Concurrency coverage:
 
-Every concurrency layer has a stress test with
-`Runtime.getRuntime().availableProcessors() + 4` workers, so the worker count is always
-greater than the core count.
-
-| Layer | Test | Contention / failure |
+| Layer | Test | Contention |
 | --- | --- | --- |
 | Core | `concurrentSendsBeyondCoreCountKeepEveryMessage` | more senders than cores; every message and id is retained |
 | Core | `concurrentConnectBeyondCoreCountAllowsExactlyOneSession` | many simultaneous logins for one user; exactly one wins |
-| Storage | `concurrentFirstConnectsBeyondCoreCountAreSafe` | many simultaneous first-time `connect` calls on one H2 row |
-| Storage | `concurrentAppendsBeyondCoreCountKeepIdsUnique` | parallel H2 transactions, unique identity values |
 | Chat gRPC | `concurrentSendsBeyondCoreCountKeepEveryMessage` | concurrent `Send` calls plus one live subscriber |
-| API | `handlesMoreConcurrentClientsThanCores` | more Netty clients than cores, merged history verified |
+| API | `handlesMoreConcurrentClientsThanCores` | more Netty clients than cores |
 | API | `concurrentDuplicateConnectsBeyondCoreCountCreateOneSession` | HTTP race on one user: one `201`, the rest `409` |
-| Sharding | `handlesMoreConcurrentUsersThanCoresAcrossShards` | concurrent users across all three shards and cross-shard delivery |
-| Sharding | `concurrentDuplicateConnectBeyondCoreCountCreatesOneSession` | race on the shard-selected user |
-| Sharding | `failsWhenOneShardIsUnavailable` | one shard is stopped; general calls fail fast, single-shard reads still work |
-| ZooKeeper | `exactlyOneServiceWinsUnderConcurrency` | many services vote for one key at once; exactly one assignment wins |
 
-Five real races were exposed and fixed by these tests:
+Worker failover is a property of the Kafka consumer group, so it is exercised by
+`perf/failover.sh` against the compose stack rather than by an in-process unit test.
 
-- H2 `connect` used `UPDATE` followed by `INSERT`, so simultaneous first-time connects
-  could violate the primary key. It now uses `MERGE INTO users ... KEY(name)`, which
-  preserves the notification preference for existing users.
-- gRPC server-stream observers are not thread-safe. Concurrent sends could call
-  `onNext` from several threads, so the subscription listener now serializes stream
-  writes.
-- Curator's `PersistentNode.setData` writes in the background, so a facade could read
-  the old service load immediately after a publish. The publisher now also performs a
-  synchronous `setData` and retries while the ephemeral node is being recreated.
-- A chat service could miss a key created while its `CuratorCache` was still starting.
-  The election now waits for the cache's `initialized` event and replays existing keys
-  before accepting new ones.
-- A failed election left an empty key behind, so services that had abstained never voted
-  for it again after capacity became available. The facade now deletes a still-empty key
-  on timeout with a versioned delete; the next request starts a fresh election.
+## Metrics
 
-The unavailable-shard test deliberately breaks the system: `POST /status/{user}` and
-merged history raise `ChatInternalException` when any shard is down, while
-`GET /users/{user}` for a user on a live shard still succeeds. That is the expected
-fail-fast behaviour without replication.
+Every application container (`api`, `chat-N`, `storage-N`) exposes Prometheus text on its
+metrics port:
 
-## Performance
+| Metric | Type | Where |
+| --- | --- | --- |
+| `archlabs_kafka_commands_total{operation,result}` | counter | API and chat workers |
+| `archlabs_kafka_command_latency_seconds{operation}` | histogram | API and chat workers |
+| `archlabs_kafka_inflight_commands` | gauge | API |
+| `archlabs_sse_events_total` | counter | API |
+| `archlabs_kafka_rebalances_total` | counter | chat workers |
+| `archlabs_sessions_resumed_total` | counter | chat workers |
+| `archlabs_persist_records_produced_total{kind}` | counter | chat workers |
+| `archlabs_persist_records_consumed_total{kind}` | counter | storage shards |
+| `archlabs_requests_total`, `archlabs_notifications_total`, `archlabs_online_users` | counter/gauge | domain |
 
-The load client and measured scaling data are in `perf/README.md`.
+Useful Prometheus queries:
+
+```promql
+sum(rate(archlabs_kafka_commands_total{result="ok"}[30s]))
+histogram_quantile(0.95, rate(archlabs_kafka_command_latency_seconds_bucket[1m]))
+```
+
+## Known limitations
+
+- One KRaft broker with replication factor 1. Kafka is a hard dependency for commands;
+  broker loss stops command processing. Production would need replication.
+- At-least-once delivery. Deterministic ids make storage writes idempotent, but a client
+  retry with a new request id can create a second message.
+- Read-after-write lag: history and pending notifications may miss the newest applied
+  record until the storage consumer commits it.
+- A down storage shard delays persistence for its users; the command path still replies.
+- Every worker replays the compacted `chat.users` topic, so memory grows with the number of
+  known users.
+
+## Previous lab (history): ZooKeeper and H2
+
+The earlier lab used the same HTTP contract with a different distribution and storage
+layer:
+
+- `api` proposed a user key in ZooKeeper; chat services published their online-user count
+  as ephemeral nodes and voted for the least-loaded owner. The winner wrote its id into
+  `/archlabs/keys/<base64url(user)>`, and the API polled that key before routing.
+- Assignments were persistent and never moved automatically: a dead owner kept failing its
+  keys until it returned.
+- `chat-service` called `storage-service` synchronously over gRPC, and each storage shard
+  wrote to its own embedded H2 file. H2 data was not migrated to PostgreSQL.
+- The previous README is still available from git history, for example:
 
 ```shell
-perf/load.sh 1 20
-perf/load.sh 10 20
-perf/load.sh 50 20
+git show 9521a24^:README.md
+git show 9521a24^:README.ru.md
 ```
+
+Uncommitted H2 files and the `zookeeper-data` volume are not used by the current stack and
+can be removed.

@@ -46,9 +46,9 @@ are outside the measured send interval.
 ## Results
 
 Environment: JDK 25, Docker 29.6.2, 14.3 GiB RAM, Docker Compose sharded stack
-(`api -> chat-1..3 -> storage-1..3`), H2 file storage with `WRITE_DELAY=0` so each
-message is durable. Each row sends 20 messages per user; the reported duration covers
-sends only.
+(`api -> chat-1..3 -> storage-1..3`). These numbers are from the **previous lab** stack:
+synchronous gRPC storage with an H2 file and `WRITE_DELAY=0` so each message is durable.
+Each row sends 20 messages per user; the reported duration covers sends only.
 
 | Users | Messages | Duration | Throughput | Errors |
 | ---: | ---: | ---: | ---: | ---: |
@@ -60,28 +60,31 @@ sends only.
 
 - Throughput rises from one client to ten clients because requests overlap while
   waiting for the storage commit. It rises only modestly at fifty clients, where the
-  per-shard H2 writer and per-message fsync saturate first.
+  H2 writer and per-message fsync saturated first.
 - The api and chat containers stayed at low CPU during the runs. That is expected:
   their work is small compared with the synchronous storage transaction.
-- The api layer is stateless and can be replicated behind a load balancer. The chat
-  layer keeps live sessions and their listener queues in memory, so replicas need
-  sticky sessions or an external session/notification bus. Each storage shard is a
-  single-writer limit for the users it owns; PostgreSQL or more shards is the next
-  scaling step.
+- In the previous stack each storage shard was a single-writer limit for the users it
+  owned. The current stack removes the database from the request path: the chat worker
+  replies after producing to Kafka, and the storage consumer applies the batch.
 - To compare a component change, keep the client, users, and message count fixed and
   use the same Prometheus scrape interval. The counters are
   `archlabs_requests_total` and `archlabs_notifications_total`.
 
-Prometheus scrapes all layers at `http://localhost:9090`; the individual metric
-endpoints are api `:9100`, chat shards `:9101`–`:9103`, and storage shards
-`:9111`–`:9113`.
+Prometheus scrapes the containers over the compose network at `http://localhost:9090`
+(only api `8080` and Prometheus `9090` are published on the host). The scrape targets are
+api `api:9100`, chat workers `chat-N:9101`, and storage shards `storage-N:9102`; the
+individual endpoints are not reachable from the host.
 
 ## Sharded stack
 
-Three identical chat/storage pairs back the input container. The api routes each user
-with `FNV-1a(user) mod 3` and fans a normal send out to the other two shards, so the send
-path performs one storage commit on the sender's shard and two notification-only
-`Deliver` calls. Measure the workload with:
+The current stack runs three chat workers in the `chat-service` consumer group and three
+PostgreSQL shards. A client command is keyed by user, so one worker handles it; the worker
+publishes message persistence for the sender's shard and notification persistence for each
+recipient's shard. History fans out to all storage shards and merges the result.
+
+The previous lab used the same FNV-1a mapping (`FNV-1a(user) mod 3`) directly in the api
+layer and fanned a normal send out to the other two shards over gRPC. Measure the current
+workload with:
 
 ```shell
 docker compose up -d --build
@@ -89,7 +92,7 @@ perf/load.sh 10 20
 perf/load.sh 50 20
 ```
 
-The per-shard metrics show that three writers now commit in parallel instead of one H2
-writer serializing all users. The api fan-out and the synchronous gather are the new
-costs on top of the request; they are visible as `api_send`, `api_deliver`, and
-`api_status` counters on the api endpoint.
+The Kafka command path and the async persistence consumers are visible in
+`archlabs_kafka_commands_total`, `archlabs_kafka_command_latency_seconds`, and
+`archlabs_persist_records_consumed_total`. The legacy api fan-out counters
+(`api_send`, `api_deliver`, `api_status`) still exist for the direct-gRPC gateway.
